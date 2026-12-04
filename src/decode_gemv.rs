@@ -14,9 +14,11 @@ pub use jero_kernels_rvv::{
 };
 
 #[cfg(not(feature = "with-kernels"))]
-use crate::repack_cache::{bf16_to_f32_finite, f16_to_f32_finite};
+use crate::repack_cache::{
+    bf16_to_f32_finite as bf16_to_f32_finite_fast, f16_to_f32_finite as f16_to_f32_finite_fast,
+};
 #[cfg(feature = "with-kernels")]
-use jero_kernels_rvv::{bf16_to_f32_finite, f16_to_f32_finite};
+use jero_kernels_rvv::{bf16_to_f32_finite_fast, f16_to_f32_finite_fast};
 
 use crate::dispatch::compute_row_dot;
 use crate::repack_cache::{resolve_2d_dims, sanitize_f32_weight};
@@ -169,7 +171,9 @@ pub fn probe_live_layer_count(weights: &dyn ModelWeights, upper: usize) -> usize
 mod portable_q8 {
     use jero_core::{K3Error, QuantType, TensorView};
 
-    use super::{bf16_to_f32_finite, f16_to_f32_finite};
+    use super::{
+        bf16_to_f32_finite_fast as bf16_to_f32_finite, f16_to_f32_finite_fast as f16_to_f32_finite,
+    };
 
     const Q8_0_BLOCK_ELEMENTS: usize = 32;
     const Q8_K_BLOCK_ELEMENTS: usize = 256;
@@ -1127,9 +1131,9 @@ pub(crate) fn dot_dense_row_zero_alloc(quant: QuantType, row_bytes: &[u8], x_f32
                     let off = (col + i) * 2;
                     let bits = u16::from_le_bytes([row_bytes[off], row_bytes[off + 1]]);
                     *dst = if is_bf16 {
-                        bf16_to_f32_finite(bits)
+                        bf16_to_f32_finite_fast(bits)
                     } else {
-                        f16_to_f32_finite(bits)
+                        f16_to_f32_finite_fast(bits)
                     };
                 }
                 let x_chunk = &x_f32[col..col + n];
@@ -1327,6 +1331,13 @@ pub fn gemv_decode_projection_with_workers(
     }
     if rows == 0 {
         return Ok(());
+    }
+
+    #[cfg(all(feature = "with-kernels", not(miri)))]
+    match quant {
+        QuantType::F16 => return jero_kernels_rvv::vec_dot_f16(output, weights, x_f32),
+        QuantType::BF16 => return jero_kernels_rvv::vec_dot_bf16(output, weights, x_f32),
+        _ => {}
     }
 
     let (prepared, row_stride_bytes) = match quant {
