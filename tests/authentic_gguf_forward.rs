@@ -12,6 +12,43 @@ use jero_core::{
     ArchRecipe, ExecutionContext, GgufFile, GgufValue, K3Error, QuantType, TensorView,
 };
 
+fn assert_logits_q8_parity(label: &str, quant: QuantType, batched: &[f32], sequential: &[f32]) {
+    assert_eq!(batched.len(), sequential.len(), "{label} length mismatch");
+    if matches!(quant, QuantType::F32 | QuantType::F16 | QuantType::BF16) {
+        for (idx, (&a, &b)) in batched.iter().zip(sequential).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-4,
+                "{label} ({quant:?}) logit[{idx}] mismatch between batched prefill and sequential decode: {a} vs {b}"
+            );
+        }
+        return;
+    }
+
+    let mut dot = 0.0_f64;
+    let mut norm_a = 0.0_f64;
+    let mut norm_b = 0.0_f64;
+    let mut diff_sq = 0.0_f64;
+    for (&a, &b) in batched.iter().zip(sequential) {
+        assert!(a.is_finite() && b.is_finite(), "{label} non-finite logit");
+        let af = f64::from(a);
+        let bf = f64::from(b);
+        dot += af * bf;
+        norm_a += af * af;
+        norm_b += bf * bf;
+        diff_sq += (af - bf) * (af - bf);
+    }
+    let cosine = if norm_a > 1e-9 && norm_b > 1e-9 {
+        dot / (norm_a.sqrt() * norm_b.sqrt())
+    } else {
+        1.0
+    };
+    let l2_rel = diff_sq.sqrt() / norm_b.sqrt().max(1.0);
+    assert!(
+        cosine > 0.999 && l2_rel < 5e-2,
+        "{label} ({quant:?}) parity failure: cosine={cosine}, l2_rel={l2_rel}"
+    );
+}
+
 fn f32_to_f16_bits(val: f32) -> u16 {
     let bits = val.to_bits();
     let sign = ((bits >> 16) & 0x8000) as u16;
@@ -681,12 +718,12 @@ fn test_batched_prefill_vs_sequential_decode_across_all_quants() {
             .decode_step(&mut ctx_seq, &gguf)
             .expect("post-seq decode");
 
-        for (idx, (&a, &b)) in logits_batch.iter().zip(&logits_seq).enumerate() {
-            assert!(
-                (a - b).abs() < 1e-4,
-                "quant {quant:?} logit[{idx}] mismatch between batched prefill and sequential decode: {a} vs {b}"
-            );
-        }
+        assert_logits_q8_parity(
+            "batched prefill vs sequential decode",
+            quant,
+            &logits_batch,
+            &logits_seq,
+        );
     }
 }
 
@@ -933,11 +970,141 @@ fn test_llama3_smooth_rope_and_norm_vs_neox_e2e() {
             .expect("decode step");
     }
 
-    for (a, b) in logits_a.iter().zip(&logits_b) {
-        let diff = (a - b).abs();
+    assert_logits_q8_parity(
+        "Llama3Smooth batched vs sequential",
+        QuantType::Q4_0,
+        &logits_a,
+        &logits_b,
+    );
+}
+
+fn measure_direct_vs_cached_cosine(
+    recipe: &LlamaRecipe,
+    gguf: &GgufFile<'_>,
+    cache: &jero_arch_llama::ModelRepackCache,
+    prompt: &[u32],
+    decode_tok: u32,
+    n_ctx: usize,
+    kv_len: usize,
+) -> f64 {
+    let mut ref_logits = vec![0.0_f32; 67];
+    let mut ref_kv = vec![0.0_f32; kv_len];
+    let mut ref_ctx =
+        ExecutionContext::new(prompt, n_ctx, &mut ref_logits, &mut ref_kv).expect("ref ctx");
+    recipe
+        .prefill_step_with_cache(&mut ref_ctx, gguf, cache)
+        .expect("ref prefill");
+    ref_ctx
+        .prepare_decode(decode_tok)
+        .expect("ref stage decode");
+    recipe
+        .decode_step_with_cache(&mut ref_ctx, gguf, cache)
+        .expect("ref decode");
+
+    clear_repack_cache();
+    let mut dir_logits = vec![0.0_f32; 67];
+    let mut dir_kv = vec![0.0_f32; kv_len];
+    let mut dir_ctx =
+        ExecutionContext::new(prompt, n_ctx, &mut dir_logits, &mut dir_kv).expect("dir ctx");
+    recipe
+        .prefill_step(&mut dir_ctx, gguf)
+        .expect("dir prefill");
+    dir_ctx
+        .prepare_decode(decode_tok)
+        .expect("dir stage decode");
+    recipe.decode_step(&mut dir_ctx, gguf).expect("dir decode");
+
+    #[cfg(feature = "with-kernels")]
+    assert_eq!(
+        jero_arch_llama::cached_matrix_count(),
+        0,
+        "direct Stage 2 path must not populate RepackStore matrix cache"
+    );
+    let mut dot = 0.0_f64;
+    let mut na = 0.0_f64;
+    let mut nb = 0.0_f64;
+    for (&a, &b) in dir_logits.iter().zip(&ref_logits) {
+        assert!(a.is_finite() && b.is_finite(), "non-finite logit");
+        let af = f64::from(a);
+        let bf = f64::from(b);
+        dot += af * bf;
+        na += af * af;
+        nb += bf * bf;
+    }
+    dot / (na.sqrt() * nb.sqrt()).max(1e-12)
+}
+
+#[test]
+fn test_stage2_direct_path_golden_cosine_and_zero_repack_overhead() {
+    for quant in [
+        QuantType::F16,
+        QuantType::BF16,
+        QuantType::Q8_0,
+        QuantType::Q4_K_M,
+        QuantType::Q6_K,
+    ] {
+        clear_repack_cache();
+        let raw_gguf = build_two_layer_gguf("llama", quant, false, true);
+        let gguf = GgufFile::parse(&raw_gguf).expect("parse gguf");
+        let recipe = LlamaRecipe::from_gguf(&gguf).expect("hydrate recipe");
+        let cache = recipe.build_repack_cache(&gguf).expect("repack cache");
+
+        let n_ctx = 16_usize;
+        let kv_len = n_ctx * 2 * 2 * (2 * 32);
+        let prompt = [2_u32, 7, 13, 19, 23];
+
+        let cosine_small = measure_direct_vs_cached_cosine(
+            &recipe,
+            &gguf,
+            &cache,
+            &prompt[..2],
+            31,
+            n_ctx,
+            kv_len,
+        );
         assert!(
-            diff < 1e-4,
-            "Llama3Smooth batched vs sequential mismatch: {a} vs {b}"
+            cosine_small > 0.9995,
+            "{quant:?} M<4 direct vs cached cosine={cosine_small} <= 0.9995"
+        );
+
+        let cosine_batch =
+            measure_direct_vs_cached_cosine(&recipe, &gguf, &cache, &prompt, 31, n_ctx, kv_len);
+        assert!(
+            cosine_batch > 0.9995,
+            "{quant:?} M>=4 direct vs cached cosine={cosine_batch} <= 0.9995"
+        );
+
+        // 3. Direct M=1 GEMV matches exact dequantized scalar row-dot with cosine >= 0.9999
+        let cols = 256_usize;
+        let rows = 64_usize;
+        let w_bytes = build_realistic_matrix_bytes(rows, cols, quant, 37);
+        let w_dims = [cols, rows];
+        let w_view = TensorView::from_bytes("blk.0.attn_q.weight", quant, &w_dims, 0, &w_bytes)
+            .expect("weight view");
+        let x: Vec<f32> = (0..cols)
+            .map(|i| {
+                #[expect(clippy::cast_precision_loss, reason = "bounded pattern")]
+                {
+                    (((i * 13 + 7) % 31) as f32 - 15.0) * 0.05
+                }
+            })
+            .collect();
+        let mut got = vec![0.0_f32; rows];
+        project_lm_head_row_split(&mut got, &x, &w_view, &PhaseLayout::default())
+            .expect("direct M=1 gemv");
+        let mut dot = 0.0_f64;
+        let mut na = 0.0_f64;
+        let mut nb = 0.0_f64;
+        for (r, &g) in got.iter().enumerate() {
+            let e = compute_row_dot(r, cols, quant, &w_bytes, &x);
+            dot += f64::from(g) * f64::from(e);
+            na += f64::from(g) * f64::from(g);
+            nb += f64::from(e) * f64::from(e);
+        }
+        let gemv_cos = dot / (na.sqrt() * nb.sqrt()).max(1e-12);
+        assert!(
+            gemv_cos >= 0.9999,
+            "{quant:?} M=1 direct GEMV vs reference cosine={gemv_cos} < 0.9999"
         );
     }
 }

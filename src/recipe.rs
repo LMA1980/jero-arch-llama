@@ -881,13 +881,6 @@ impl LlamaRecipe {
                 } else {
                     None
                 };
-            let known_bias = |cached: Option<&Aligned128F32>, fb_present: Option<bool>| {
-                if layer_cache.is_some() {
-                    Some(cached.is_some())
-                } else {
-                    fb_present
-                }
-            };
 
             self.apply_rmsnorm_batch(
                 norm,
@@ -899,72 +892,139 @@ impl LlamaRecipe {
                 weights,
             )?;
 
-            let qkv_act = DecodeActQ8View::quantize_row_in_scope(norm, scope)?;
-            project_decode_step_matrix(
-                q,
-                &keys.attn_q,
-                &qkv_act,
-                geom.total_q,
-                geom.hidden_dim,
-                weights,
-                layer_cache.map(|lc| &*lc.wq),
-                synthetic_mode,
-                1.0,
-            )?;
-            let q_bias = layer_cache.and_then(|lc| lc.attn_q_bias.as_ref());
-            add_optional_bias(
-                q,
-                &keys.attn_q_bias,
-                q_bias,
-                known_bias(q_bias, fallback_biases.map(CachedLayerBiasFlags::has_q)),
-                geom.total_q,
-                1,
-                weights,
-            )?;
+            if let Some(lc) = layer_cache {
+                let qkv_act = DecodeActQ8View::quantize_row_in_scope(norm, scope)?;
+                project_decode_step_matrix(
+                    q,
+                    &keys.attn_q,
+                    &qkv_act,
+                    geom.total_q,
+                    geom.hidden_dim,
+                    weights,
+                    Some(&*lc.wq),
+                    synthetic_mode,
+                    1.0,
+                )?;
+                let q_bias = lc.attn_q_bias.as_ref();
+                add_optional_bias(
+                    q,
+                    &keys.attn_q_bias,
+                    q_bias,
+                    Some(q_bias.is_some()),
+                    geom.total_q,
+                    1,
+                    weights,
+                )?;
 
-            project_decode_step_matrix(
-                k,
-                &keys.attn_k,
-                &qkv_act,
-                geom.total_kv,
-                geom.hidden_dim,
-                weights,
-                layer_cache.map(|lc| &*lc.wk),
-                synthetic_mode,
-                1.0,
-            )?;
-            let k_bias = layer_cache.and_then(|lc| lc.attn_k_bias.as_ref());
-            add_optional_bias(
-                k,
-                &keys.attn_k_bias,
-                k_bias,
-                known_bias(k_bias, fallback_biases.map(CachedLayerBiasFlags::has_k)),
-                geom.total_kv,
-                1,
-                weights,
-            )?;
+                project_decode_step_matrix(
+                    k,
+                    &keys.attn_k,
+                    &qkv_act,
+                    geom.total_kv,
+                    geom.hidden_dim,
+                    weights,
+                    Some(&*lc.wk),
+                    synthetic_mode,
+                    1.0,
+                )?;
+                let k_bias = lc.attn_k_bias.as_ref();
+                add_optional_bias(
+                    k,
+                    &keys.attn_k_bias,
+                    k_bias,
+                    Some(k_bias.is_some()),
+                    geom.total_kv,
+                    1,
+                    weights,
+                )?;
 
-            project_decode_step_matrix(
-                v,
-                &keys.attn_v,
-                &qkv_act,
-                geom.total_kv,
-                geom.hidden_dim,
-                weights,
-                layer_cache.map(|lc| &*lc.wv),
-                synthetic_mode,
-                1.0,
-            )?;
-            let v_bias = layer_cache.and_then(|lc| lc.attn_v_bias.as_ref());
-            add_optional_bias(
-                v,
-                &keys.attn_v_bias,
-                v_bias,
-                known_bias(v_bias, fallback_biases.map(CachedLayerBiasFlags::has_v)),
-                geom.total_kv,
-                1,
-                weights,
-            )?;
+                project_decode_step_matrix(
+                    v,
+                    &keys.attn_v,
+                    &qkv_act,
+                    geom.total_kv,
+                    geom.hidden_dim,
+                    weights,
+                    Some(&*lc.wv),
+                    synthetic_mode,
+                    1.0,
+                )?;
+                let v_bias = lc.attn_v_bias.as_ref();
+                add_optional_bias(
+                    v,
+                    &keys.attn_v_bias,
+                    v_bias,
+                    Some(v_bias.is_some()),
+                    geom.total_kv,
+                    1,
+                    weights,
+                )?;
+            } else {
+                // Pre-quantize `norm` lazily once in `q8_scratch` and share across Q, K, and V.
+                q8_scratch.invalidate();
+                project_decode_direct(
+                    q,
+                    &keys.attn_q,
+                    norm,
+                    &mut q8_scratch,
+                    geom.total_q,
+                    geom.hidden_dim,
+                    weights,
+                    synthetic_mode,
+                    1.0,
+                )?;
+                add_optional_bias(
+                    q,
+                    &keys.attn_q_bias,
+                    None,
+                    fallback_biases.map(CachedLayerBiasFlags::has_q),
+                    geom.total_q,
+                    1,
+                    weights,
+                )?;
+
+                project_decode_direct(
+                    k,
+                    &keys.attn_k,
+                    norm,
+                    &mut q8_scratch,
+                    geom.total_kv,
+                    geom.hidden_dim,
+                    weights,
+                    synthetic_mode,
+                    1.0,
+                )?;
+                add_optional_bias(
+                    k,
+                    &keys.attn_k_bias,
+                    None,
+                    fallback_biases.map(CachedLayerBiasFlags::has_k),
+                    geom.total_kv,
+                    1,
+                    weights,
+                )?;
+
+                project_decode_direct(
+                    v,
+                    &keys.attn_v,
+                    norm,
+                    &mut q8_scratch,
+                    geom.total_kv,
+                    geom.hidden_dim,
+                    weights,
+                    synthetic_mode,
+                    1.0,
+                )?;
+                add_optional_bias(
+                    v,
+                    &keys.attn_v_bias,
+                    None,
+                    fallback_biases.map(CachedLayerBiasFlags::has_v),
+                    geom.total_kv,
+                    1,
+                    weights,
+                )?;
+            }
 
             if !self.should_skip_rope(layer) && pos > 0 {
                 apply_rope_with_cos_sin_compat(
@@ -1001,10 +1061,7 @@ impl LlamaRecipe {
                 scores_scratch,
             )?;
 
-            if layer_cache.is_some()
-                || !synthetic_mode
-                || weights.contains_tensor(&keys.attn_output)
-            {
+            if let Some(lc) = layer_cache {
                 let o_act = DecodeActQ8View::quantize_row_in_scope(attn_out, scope)?;
                 project_decode_step_matrix(
                     proj_hidden,
@@ -1013,16 +1070,16 @@ impl LlamaRecipe {
                     geom.hidden_dim,
                     geom.total_q,
                     weights,
-                    layer_cache.map(|lc| &*lc.wo),
+                    Some(&*lc.wo),
                     false,
                     0.0,
                 )?;
-                let o_bias = layer_cache.and_then(|lc| lc.attn_output_bias.as_ref());
+                let o_bias = lc.attn_output_bias.as_ref();
                 add_optional_bias(
                     proj_hidden,
                     &keys.attn_output_bias,
                     o_bias,
-                    known_bias(o_bias, fallback_biases.map(CachedLayerBiasFlags::has_o)),
+                    Some(o_bias.is_some()),
                     geom.hidden_dim,
                     1,
                     weights,
@@ -1030,12 +1087,35 @@ impl LlamaRecipe {
                 for (h, &p) in hidden.iter_mut().zip(&*proj_hidden) {
                     *h += p;
                 }
-            } else if synthetic_mode {
+            } else if !synthetic_mode || weights.contains_tensor(&keys.attn_output) {
+                q8_scratch.invalidate();
+                project_decode_direct(
+                    proj_hidden,
+                    &keys.attn_output,
+                    attn_out,
+                    &mut q8_scratch,
+                    geom.hidden_dim,
+                    geom.total_q,
+                    weights,
+                    false,
+                    0.0,
+                )?;
+                add_optional_bias(
+                    proj_hidden,
+                    &keys.attn_output_bias,
+                    None,
+                    fallback_biases.map(CachedLayerBiasFlags::has_o),
+                    geom.hidden_dim,
+                    1,
+                    weights,
+                )?;
+                for (h, &p) in hidden.iter_mut().zip(&*proj_hidden) {
+                    *h += p;
+                }
+            } else {
                 for (i, h) in hidden.iter_mut().enumerate() {
                     *h += attn_out[i % geom.total_q] * 0.05;
                 }
-            } else {
-                return Err(missing_tensor_err(&keys.attn_output));
             }
 
             self.apply_rmsnorm_batch(
@@ -1048,32 +1128,32 @@ impl LlamaRecipe {
                 weights,
             )?;
 
-            let ffn_act_view = DecodeActQ8View::quantize_row_in_scope(norm, scope)?;
-            project_decode_step_matrix(
-                gate,
-                &keys.ffn_gate,
-                &ffn_act_view,
-                geom.ffn_dim,
-                geom.hidden_dim,
-                weights,
-                layer_cache.map(|lc| &*lc.wgate),
-                synthetic_mode,
-                1.0,
-            )?;
-            project_decode_step_matrix(
-                up,
-                &keys.ffn_up,
-                &ffn_act_view,
-                geom.ffn_dim,
-                geom.hidden_dim,
-                weights,
-                layer_cache.map(|lc| &*lc.wup),
-                synthetic_mode,
-                0.5,
-            )?;
-            swiglu_compat(ffn_act, gate, up)?;
+            if let Some(lc) = layer_cache {
+                let ffn_act_view = DecodeActQ8View::quantize_row_in_scope(norm, scope)?;
+                project_decode_step_matrix(
+                    gate,
+                    &keys.ffn_gate,
+                    &ffn_act_view,
+                    geom.ffn_dim,
+                    geom.hidden_dim,
+                    weights,
+                    Some(&*lc.wgate),
+                    synthetic_mode,
+                    1.0,
+                )?;
+                project_decode_step_matrix(
+                    up,
+                    &keys.ffn_up,
+                    &ffn_act_view,
+                    geom.ffn_dim,
+                    geom.hidden_dim,
+                    weights,
+                    Some(&*lc.wup),
+                    synthetic_mode,
+                    0.5,
+                )?;
+                swiglu_compat(ffn_act, gate, up)?;
 
-            if layer_cache.is_some() || !synthetic_mode || weights.contains_tensor(&keys.ffn_down) {
                 let down_act = DecodeActQ8View::quantize_row_in_scope(ffn_act, scope)?;
                 project_decode_step_matrix(
                     proj_hidden,
@@ -1082,19 +1162,60 @@ impl LlamaRecipe {
                     geom.hidden_dim,
                     geom.ffn_dim,
                     weights,
-                    layer_cache.map(|lc| &*lc.wdown),
+                    Some(&*lc.wdown),
                     false,
                     0.0,
                 )?;
                 for (h, &p) in hidden.iter_mut().zip(&*proj_hidden) {
                     *h += p;
                 }
-            } else if synthetic_mode {
-                for (i, h) in hidden.iter_mut().enumerate() {
-                    *h += ffn_act[i % geom.ffn_dim] * 0.01;
-                }
             } else {
-                return Err(missing_tensor_err(&keys.ffn_down));
+                q8_scratch.invalidate();
+                project_decode_direct(
+                    gate,
+                    &keys.ffn_gate,
+                    norm,
+                    &mut q8_scratch,
+                    geom.ffn_dim,
+                    geom.hidden_dim,
+                    weights,
+                    synthetic_mode,
+                    1.0,
+                )?;
+                project_decode_direct(
+                    up,
+                    &keys.ffn_up,
+                    norm,
+                    &mut q8_scratch,
+                    geom.ffn_dim,
+                    geom.hidden_dim,
+                    weights,
+                    synthetic_mode,
+                    0.5,
+                )?;
+                swiglu_compat(ffn_act, gate, up)?;
+
+                if !synthetic_mode || weights.contains_tensor(&keys.ffn_down) {
+                    q8_scratch.invalidate();
+                    project_decode_direct(
+                        proj_hidden,
+                        &keys.ffn_down,
+                        ffn_act,
+                        &mut q8_scratch,
+                        geom.hidden_dim,
+                        geom.ffn_dim,
+                        weights,
+                        false,
+                        0.0,
+                    )?;
+                    for (h, &p) in hidden.iter_mut().zip(&*proj_hidden) {
+                        *h += p;
+                    }
+                } else {
+                    for (i, h) in hidden.iter_mut().enumerate() {
+                        *h += ffn_act[i % geom.ffn_dim] * 0.01;
+                    }
+                }
             }
         }
 
@@ -1470,6 +1591,15 @@ impl LlamaRecipe {
         };
         let eps = self.rms_eps.max(1.0e-7);
 
+        #[cfg(not(miri))]
+        if m >= 2 && dim > 0 {
+            use rayon::prelude::*;
+            return output[..m * dim]
+                .par_chunks_exact_mut(dim)
+                .zip(input[..m * dim].par_chunks_exact(dim))
+                .try_for_each(|(out_row, in_row)| rmsnorm_row(out_row, in_row, w_f32, eps));
+        }
+
         for tok in 0..m {
             let in_row = &input[tok * dim..(tok + 1) * dim];
             let out_row = &mut output[tok * dim..(tok + 1) * dim];
@@ -1547,6 +1677,25 @@ impl LlamaRecipe {
         let mut shared_hidden_act = QuantizedBatchAct::new();
         let mut shared_q_act = QuantizedBatchAct::new();
         let mut shared_ffn_act = QuantizedBatchAct::new();
+        let (mut small_q8_buf, mut super_q8k_buf) = if m < 4 && cache.is_none() {
+            let small_cols = [geom.hidden_dim, geom.total_q, geom.ffn_dim]
+                .into_iter()
+                .filter(|&c| c % 32 == 0)
+                .max()
+                .unwrap_or(0);
+            let super_cols = [geom.hidden_dim, geom.total_q, geom.ffn_dim]
+                .into_iter()
+                .filter(|&c| c % 256 == 0)
+                .max()
+                .unwrap_or(0);
+            (
+                vec![BlockQ8_0::ZERO; small_cols / 32],
+                vec![BlockQ8K::ZERO; super_cols / 256],
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let mut direct_q8_scratch = DecodeQ8Scratch::new(&mut small_q8_buf, &mut super_q8k_buf);
 
         #[expect(
             clippy::cast_precision_loss,
@@ -1580,6 +1729,7 @@ impl LlamaRecipe {
                 weights,
                 layer_cache,
                 &mut shared_hidden_act,
+                &mut direct_q8_scratch,
             )?;
 
             // 3. Rotary Position Embeddings on BOTH Q and K
@@ -1652,33 +1802,16 @@ impl LlamaRecipe {
             } else {
                 let attn_out_name = &keys.attn_output;
                 if weights.contains_tensor(attn_out_name) {
-                    let out_tensor = weights.tensor(attn_out_name)?;
-                    let (rows, cols) = resolve_2d_dims(&out_tensor, geom.total_q)?;
-                    if rows != geom.hidden_dim {
-                        return Err(K3Error::TensorBoundsError {
-                            tensor_name: attn_out_name.clone(),
-                            offset: out_tensor.offset(),
-                            byte_len: out_tensor.byte_len(),
-                            buffer_len: out_tensor.as_bytes().len(),
-                            reason: format!(
-                                "attn_output rows {rows} != hidden_dim {}",
-                                geom.hidden_dim
-                            ),
-                        });
-                    }
-                    let cached = get_or_repack(&out_tensor, rows, cols)?;
-                    let wo_act = if cached.uses_repacked_storage() {
-                        shared_q_act.quantize_into(&attn_out_batch, m, geom.total_q)?;
-                        Some(&shared_q_act)
-                    } else {
-                        None
-                    };
-                    cached.project_batch_with_act(
+                    project_batch_direct(
                         &mut proj_hidden_batch,
+                        attn_out_name,
                         &attn_out_batch,
-                        wo_act,
+                        &mut direct_q8_scratch,
+                        geom.hidden_dim,
+                        geom.total_q,
                         m,
-                        true,
+                        weights,
+                        0.0,
                     )?;
                     add_optional_bias(
                         &mut proj_hidden_batch,
@@ -1732,6 +1865,7 @@ impl LlamaRecipe {
                 layer_cache,
                 &mut shared_hidden_act,
                 &mut shared_ffn_act,
+                &mut direct_q8_scratch,
             )?;
         }
 
@@ -2024,6 +2158,92 @@ fn compute_decode_scratch_bytes(
 
 #[expect(
     clippy::too_many_arguments,
+    reason = "single-token zero-allocation decode projection sharing DecodeQ8Scratch"
+)]
+fn project_decode_direct(
+    out: &mut [f32],
+    tensor_name: &str,
+    x_f32: &[f32],
+    q8_scratch: &mut DecodeQ8Scratch<'_>,
+    expected_rows: usize,
+    expected_cols: usize,
+    weights: &dyn ModelWeights,
+    synthetic_mode: bool,
+    synth_scale: f32,
+) -> Result<(), K3Error> {
+    if weights.tensor_count() > 0 || weights.contains_tensor(tensor_name) {
+        let tensor = weights.tensor(tensor_name)?;
+        let (rows, _cols) = resolve_2d_dims(&tensor, expected_cols)?;
+        if rows != expected_rows {
+            return Err(K3Error::TensorBoundsError {
+                tensor_name: tensor_name.to_owned(),
+                offset: tensor.offset(),
+                byte_len: tensor.byte_len(),
+                buffer_len: tensor.as_bytes().len(),
+                reason: format!("{tensor_name} rows {rows} != expected {expected_rows}"),
+            });
+        }
+        return gemv_decode_projection(out, &tensor, x_f32, q8_scratch);
+    }
+    if synthetic_mode {
+        fill_synthetic_proj(out, x_f32, expected_rows, expected_cols, 1, synth_scale);
+        return Ok(());
+    }
+    Err(missing_tensor_err(tensor_name))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "direct prefill projection without cold RepackedWeight repacking"
+)]
+fn project_batch_direct(
+    out: &mut [f32],
+    tensor_name: &str,
+    x_batch: &[f32],
+    q8_scratch: &mut DecodeQ8Scratch<'_>,
+    expected_rows: usize,
+    expected_cols: usize,
+    m: usize,
+    weights: &dyn ModelWeights,
+    synth_scale: f32,
+) -> Result<(), K3Error> {
+    if weights.tensor_count() > 0 || weights.contains_tensor(tensor_name) {
+        let tensor = weights.tensor(tensor_name)?;
+        let (rows, cols) = resolve_2d_dims(&tensor, expected_cols)?;
+        if rows != expected_rows {
+            return Err(K3Error::TensorBoundsError {
+                tensor_name: tensor_name.to_owned(),
+                offset: tensor.offset(),
+                byte_len: tensor.byte_len(),
+                buffer_len: tensor.as_bytes().len(),
+                reason: format!("{tensor_name} rows {rows} != expected {expected_rows}"),
+            });
+        }
+        if m < 4 {
+            for tok in 0..m {
+                q8_scratch.invalidate();
+                let x_row = &x_batch[tok * cols..(tok + 1) * cols];
+                let out_row = &mut out[tok * rows..(tok + 1) * rows];
+                gemv_decode_projection(out_row, &tensor, x_row, q8_scratch)?;
+            }
+            return Ok(());
+        }
+        #[cfg(all(feature = "with-kernels", not(miri)))]
+        if tensor.quant() != QuantType::F32 {
+            return jero_kernels_rvv::matmul_quant_parallel(out, &tensor, x_batch, m);
+        }
+        let cached = CachedMatrix::repack(&tensor, rows, cols)?;
+        return cached.project_batch_with_act(out, x_batch, None, m, true);
+    }
+    if weights.tensor_count() == 0 {
+        fill_synthetic_proj(out, x_batch, expected_rows, expected_cols, m, synth_scale);
+        return Ok(());
+    }
+    Err(missing_tensor_err(tensor_name))
+}
+
+#[expect(
+    clippy::too_many_arguments,
     reason = "single-token zero-allocation decode projection sharing DecodeActQ8View"
 )]
 fn project_decode_step_matrix(
@@ -2082,31 +2302,87 @@ fn project_decode_step_matrix(
     Err(missing_tensor_err(tensor_name))
 }
 
-fn load_optional_proj_matrix(
-    name: &str,
-    expected_rows: usize,
-    expected_cols: usize,
-    label: &str,
+#[expect(
+    clippy::too_many_arguments,
+    reason = "direct QKV batched projection without cold RepackedWeight repacking"
+)]
+fn project_qkv_direct(
+    keys: &LayerTensorKeys,
+    norm_batch: &[f32],
+    q_batch: &mut [f32],
+    k_batch: &mut [f32],
+    v_batch: &mut [f32],
+    geom: EffectiveGeometry,
+    m: usize,
     weights: &dyn ModelWeights,
-) -> Result<Option<std::sync::Arc<CachedMatrix>>, K3Error> {
-    if !weights.contains_tensor(name) {
-        if weights.tensor_count() == 0 {
-            return Ok(None);
+    direct_q8_scratch: &mut DecodeQ8Scratch<'_>,
+) -> Result<(), K3Error> {
+    if m < 4 {
+        let h_dim = geom.hidden_dim;
+        for tok in 0..m {
+            direct_q8_scratch.invalidate();
+            let norm_tok = &norm_batch[tok * h_dim..(tok + 1) * h_dim];
+            for (out_batch, name, bias_name, rows) in [
+                (&mut *q_batch, &keys.attn_q, &keys.attn_q_bias, geom.total_q),
+                (
+                    &mut *k_batch,
+                    &keys.attn_k,
+                    &keys.attn_k_bias,
+                    geom.total_kv,
+                ),
+                (
+                    &mut *v_batch,
+                    &keys.attn_v,
+                    &keys.attn_v_bias,
+                    geom.total_kv,
+                ),
+            ] {
+                let out_tok = &mut out_batch[tok * rows..(tok + 1) * rows];
+                project_batch_direct(
+                    out_tok,
+                    name,
+                    norm_tok,
+                    direct_q8_scratch,
+                    rows,
+                    h_dim,
+                    1,
+                    weights,
+                    1.0,
+                )?;
+                add_optional_bias(out_tok, bias_name, None, None, rows, 1, weights)?;
+            }
         }
-        return Err(missing_tensor_err(name));
+        return Ok(());
     }
-    let t = weights.tensor(name)?;
-    let (rows, cols) = resolve_2d_dims(&t, expected_cols)?;
-    if rows != expected_rows {
-        return Err(K3Error::TensorBoundsError {
-            tensor_name: name.to_owned(),
-            offset: t.offset(),
-            byte_len: t.byte_len(),
-            buffer_len: t.as_bytes().len(),
-            reason: format!("{label} rows {rows} != expected {expected_rows}"),
-        });
+    for (out, name, bias_name, rows) in [
+        (&mut *q_batch, &keys.attn_q, &keys.attn_q_bias, geom.total_q),
+        (
+            &mut *k_batch,
+            &keys.attn_k,
+            &keys.attn_k_bias,
+            geom.total_kv,
+        ),
+        (
+            &mut *v_batch,
+            &keys.attn_v,
+            &keys.attn_v_bias,
+            geom.total_kv,
+        ),
+    ] {
+        project_batch_direct(
+            out,
+            name,
+            norm_batch,
+            direct_q8_scratch,
+            rows,
+            geom.hidden_dim,
+            m,
+            weights,
+            1.0,
+        )?;
+        add_optional_bias(out, bias_name, None, None, rows, m, weights)?;
     }
-    Ok(Some(get_or_repack(&t, rows, cols)?))
+    Ok(())
 }
 
 #[expect(
@@ -2124,38 +2400,26 @@ fn project_qkv_layer(
     weights: &dyn ModelWeights,
     layer_cache: Option<&LayerRepackCache>,
     shared_act_buf: &mut QuantizedBatchAct,
+    direct_q8_scratch: &mut DecodeQ8Scratch<'_>,
 ) -> Result<(), K3Error> {
-    let (q_mat, k_mat, v_mat) = if let Some(lc) = layer_cache {
-        (
-            Some(std::sync::Arc::clone(&lc.wq)),
-            Some(std::sync::Arc::clone(&lc.wk)),
-            Some(std::sync::Arc::clone(&lc.wv)),
-        )
-    } else {
-        (
-            load_optional_proj_matrix(
-                &keys.attn_q,
-                geom.total_q,
-                geom.hidden_dim,
-                "attn_q",
-                weights,
-            )?,
-            load_optional_proj_matrix(
-                &keys.attn_k,
-                geom.total_kv,
-                geom.hidden_dim,
-                "attn_k",
-                weights,
-            )?,
-            load_optional_proj_matrix(
-                &keys.attn_v,
-                geom.total_kv,
-                geom.hidden_dim,
-                "attn_v",
-                weights,
-            )?,
-        )
+    let Some(lc) = layer_cache else {
+        return project_qkv_direct(
+            keys,
+            norm_batch,
+            q_batch,
+            k_batch,
+            v_batch,
+            geom,
+            m,
+            weights,
+            direct_q8_scratch,
+        );
     };
+    let (q_mat, k_mat, v_mat) = (
+        Some(std::sync::Arc::clone(&lc.wq)),
+        Some(std::sync::Arc::clone(&lc.wk)),
+        Some(std::sync::Arc::clone(&lc.wv)),
+    );
 
     let needs_repacked_act = q_mat
         .as_ref()
@@ -2380,7 +2644,108 @@ fn execute_layer_causal_gqa(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "executes batched gate, up, SwiGLU, and down FFN projections on preallocated workspaces"
+    reason = "direct SwiGLU FFN batched execution without cold RepackedWeight repacking"
+)]
+fn execute_layer_swiglu_direct(
+    keys: &LayerTensorKeys,
+    norm_batch: &[f32],
+    gate_batch: &mut [f32],
+    up_batch: &mut [f32],
+    ffn_act_batch: &mut [f32],
+    proj_hidden_batch: &mut [f32],
+    hidden_batch: &mut [f32],
+    geom: EffectiveGeometry,
+    m: usize,
+    weights: &dyn ModelWeights,
+    direct_q8_scratch: &mut DecodeQ8Scratch<'_>,
+) -> Result<(), K3Error> {
+    if m < 4 {
+        let h_dim = geom.hidden_dim;
+        let f_dim = geom.ffn_dim;
+        for tok in 0..m {
+            direct_q8_scratch.invalidate();
+            let norm_tok = &norm_batch[tok * h_dim..(tok + 1) * h_dim];
+            let gate_tok = &mut gate_batch[tok * f_dim..(tok + 1) * f_dim];
+            let up_tok = &mut up_batch[tok * f_dim..(tok + 1) * f_dim];
+            project_batch_direct(
+                gate_tok,
+                &keys.ffn_gate,
+                norm_tok,
+                direct_q8_scratch,
+                f_dim,
+                h_dim,
+                1,
+                weights,
+                1.0,
+            )?;
+            project_batch_direct(
+                up_tok,
+                &keys.ffn_up,
+                norm_tok,
+                direct_q8_scratch,
+                f_dim,
+                h_dim,
+                1,
+                weights,
+                0.5,
+            )?;
+        }
+    } else {
+        project_batch_direct(
+            gate_batch,
+            &keys.ffn_gate,
+            norm_batch,
+            direct_q8_scratch,
+            geom.ffn_dim,
+            geom.hidden_dim,
+            m,
+            weights,
+            1.0,
+        )?;
+        project_batch_direct(
+            up_batch,
+            &keys.ffn_up,
+            norm_batch,
+            direct_q8_scratch,
+            geom.ffn_dim,
+            geom.hidden_dim,
+            m,
+            weights,
+            0.5,
+        )?;
+    }
+    swiglu_compat(ffn_act_batch, gate_batch, up_batch)?;
+
+    if weights.tensor_count() > 0 || weights.contains_tensor(&keys.ffn_down) {
+        project_batch_direct(
+            proj_hidden_batch,
+            &keys.ffn_down,
+            ffn_act_batch,
+            direct_q8_scratch,
+            geom.hidden_dim,
+            geom.ffn_dim,
+            m,
+            weights,
+            0.0,
+        )?;
+        for (h, &p) in hidden_batch.iter_mut().zip(&*proj_hidden_batch) {
+            *h += p;
+        }
+    } else {
+        for tok in 0..m {
+            let h_row = &mut hidden_batch[tok * geom.hidden_dim..(tok + 1) * geom.hidden_dim];
+            let f_row = &ffn_act_batch[tok * geom.ffn_dim..(tok + 1) * geom.ffn_dim];
+            for (i, h) in h_row.iter_mut().enumerate() {
+                *h += f_row[i % geom.ffn_dim] * 0.01;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "computes SwiGLU gate, up, and down projections with shared activation scratch"
 )]
 fn execute_layer_swiglu_ffn(
     keys: &LayerTensorKeys,
@@ -2396,38 +2761,28 @@ fn execute_layer_swiglu_ffn(
     layer_cache: Option<&LayerRepackCache>,
     shared_hidden_act: &mut QuantizedBatchAct,
     shared_ffn_act: &mut QuantizedBatchAct,
+    direct_q8_scratch: &mut DecodeQ8Scratch<'_>,
 ) -> Result<(), K3Error> {
-    let (gate_mat, up_mat, down_mat) = if let Some(lc) = layer_cache {
-        (
-            Some(std::sync::Arc::clone(&lc.wgate)),
-            Some(std::sync::Arc::clone(&lc.wup)),
-            Some(std::sync::Arc::clone(&lc.wdown)),
-        )
-    } else {
-        (
-            load_optional_proj_matrix(
-                &keys.ffn_gate,
-                geom.ffn_dim,
-                geom.hidden_dim,
-                "ffn_gate",
-                weights,
-            )?,
-            load_optional_proj_matrix(
-                &keys.ffn_up,
-                geom.ffn_dim,
-                geom.hidden_dim,
-                "ffn_up",
-                weights,
-            )?,
-            load_optional_proj_matrix(
-                &keys.ffn_down,
-                geom.hidden_dim,
-                geom.ffn_dim,
-                "ffn_down",
-                weights,
-            )?,
-        )
+    let Some(lc) = layer_cache else {
+        return execute_layer_swiglu_direct(
+            keys,
+            norm_batch,
+            gate_batch,
+            up_batch,
+            ffn_act_batch,
+            proj_hidden_batch,
+            hidden_batch,
+            geom,
+            m,
+            weights,
+            direct_q8_scratch,
+        );
     };
+    let (gate_mat, up_mat, down_mat) = (
+        Some(std::sync::Arc::clone(&lc.wgate)),
+        Some(std::sync::Arc::clone(&lc.wup)),
+        Some(std::sync::Arc::clone(&lc.wdown)),
+    );
 
     let needs_hidden_act = gate_mat
         .as_ref()
