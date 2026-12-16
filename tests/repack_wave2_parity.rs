@@ -236,12 +236,7 @@ fn test_wave2_all_nine_quants_repacked_gemv_gemm_and_unadmitted_rejection() {
     }
 
     let rejected = [
-        QuantType::Q2_K,
-        QuantType::Q3_K,
-        QuantType::Q4_1,
-        QuantType::Q5_1,
         QuantType::Q8_1,
-        QuantType::IQ4_NL,
         QuantType::TQ1_0,
         QuantType::TQ2_0,
         QuantType::I2_S,

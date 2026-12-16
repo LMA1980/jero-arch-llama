@@ -8,9 +8,11 @@ use jero_core::{K3Error, ModelWeights, QuantType, TensorView};
 
 #[cfg(feature = "with-kernels")]
 pub use jero_kernels_rvv::{
-    BlockQ8_0, BlockQ8K, gemv_q4_0_q8_0, gemv_q4_k_q8_k, gemv_q5_0_q8_0, gemv_q5_k_q8_k,
-    gemv_q6_k_q8_k, gemv_q8_0_q8_0, gemv_tq1_0_q8_k, gemv_tq2_0_q8_k, quantize_row_q8_0,
-    quantize_row_q8_k,
+    BlockQ8_0, BlockQ8K, gemv_iq1_m_q8_k, gemv_iq1_s_q8_k, gemv_iq2_s_q8_k, gemv_iq2_xs_q8_k,
+    gemv_iq2_xxs_q8_k, gemv_iq3_s_q8_k, gemv_iq3_xxs_q8_k, gemv_iq4_nl_q8_0, gemv_iq4_xs_q8_k,
+    gemv_q2_k_q8_k, gemv_q3_k_q8_k, gemv_q4_0_q8_0, gemv_q4_1_q8_0, gemv_q4_k_q8_k, gemv_q5_0_q8_0,
+    gemv_q5_1_q8_0, gemv_q5_k_q8_k, gemv_q6_k_q8_k, gemv_q8_0_q8_0, gemv_tq1_0_q8_k,
+    gemv_tq2_0_q8_k, quantize_row_q8_0, quantize_row_q8_k,
 };
 
 #[cfg(not(feature = "with-kernels"))]
@@ -1214,7 +1216,16 @@ fn eval_gemv_chunk(
                 QuantType::Q4_0 => gemv_q4_0_q8_0(output, &sub_view, x_q8),
                 QuantType::Q5_0 => gemv_q5_0_q8_0(output, &sub_view, x_q8),
                 QuantType::Q8_0 => gemv_q8_0_q8_0(output, &sub_view, x_q8),
-                _ => unreachable!("Q8_0 PreparedAct restricted to Q4_0/Q5_0/Q8_0"),
+                #[cfg(feature = "with-kernels")]
+                QuantType::Q4_1 => gemv_q4_1_q8_0(output, &sub_view, x_q8),
+                #[cfg(feature = "with-kernels")]
+                QuantType::Q5_1 => gemv_q5_1_q8_0(output, &sub_view, x_q8),
+                #[cfg(feature = "with-kernels")]
+                QuantType::IQ4_NL => gemv_iq4_nl_q8_0(output, &sub_view, x_q8),
+                other => Err(K3Error::CapabilityMismatch {
+                    architecture: "llama".to_owned(),
+                    reason: format!("quant {other:?} M=1 Q8_0 GEMV requires with-kernels feature"),
+                }),
             }
         }
         PreparedAct::Q8K(x_q8k) => {
@@ -1232,7 +1243,30 @@ fn eval_gemv_chunk(
                 QuantType::Q6_K => gemv_q6_k_q8_k(output, &sub_view, x_q8k),
                 QuantType::TQ1_0 => gemv_tq1_0_q8_k(output, &sub_view, x_q8k),
                 QuantType::TQ2_0 => gemv_tq2_0_q8_k(output, &sub_view, x_q8k),
-                _ => unreachable!("Q8K PreparedAct restricted to K/ternary quants"),
+                #[cfg(feature = "with-kernels")]
+                QuantType::Q2_K => gemv_q2_k_q8_k(output, &sub_view, x_q8k),
+                #[cfg(feature = "with-kernels")]
+                QuantType::Q3_K => gemv_q3_k_q8_k(output, &sub_view, x_q8k),
+                #[cfg(feature = "with-kernels")]
+                QuantType::IQ2_XXS => gemv_iq2_xxs_q8_k(output, &sub_view, x_q8k),
+                #[cfg(feature = "with-kernels")]
+                QuantType::IQ2_XS => gemv_iq2_xs_q8_k(output, &sub_view, x_q8k),
+                #[cfg(feature = "with-kernels")]
+                QuantType::IQ2_S => gemv_iq2_s_q8_k(output, &sub_view, x_q8k),
+                #[cfg(feature = "with-kernels")]
+                QuantType::IQ1_S => gemv_iq1_s_q8_k(output, &sub_view, x_q8k),
+                #[cfg(feature = "with-kernels")]
+                QuantType::IQ1_M => gemv_iq1_m_q8_k(output, &sub_view, x_q8k),
+                #[cfg(feature = "with-kernels")]
+                QuantType::IQ3_XXS => gemv_iq3_xxs_q8_k(output, &sub_view, x_q8k),
+                #[cfg(feature = "with-kernels")]
+                QuantType::IQ3_S => gemv_iq3_s_q8_k(output, &sub_view, x_q8k),
+                #[cfg(feature = "with-kernels")]
+                QuantType::IQ4_XS => gemv_iq4_xs_q8_k(output, &sub_view, x_q8k),
+                other => Err(K3Error::CapabilityMismatch {
+                    architecture: "llama".to_owned(),
+                    reason: format!("quant {other:?} M=1 Q8_K GEMV requires with-kernels feature"),
+                }),
             }
         }
         PreparedAct::DenseF32 => {
@@ -1290,6 +1324,10 @@ fn recurse_gemv_4_aligned(
 /// Returns [`K3Error::CapabilityMismatch`] if `weights.quant()` is unsupported, or
 /// [`K3Error::TensorBoundsError`] when dimensions, block alignment, or scratch capacities
 /// do not match `weights`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "dispatches M=1 GEMV kernels across all admitted quantization formats"
+)]
 pub fn gemv_decode_projection_with_workers(
     output: &mut [f32],
     weights: &TensorView<'_>,
@@ -1304,11 +1342,24 @@ pub fn gemv_decode_projection_with_workers(
             | QuantType::F16
             | QuantType::BF16
             | QuantType::Q4_0
+            | QuantType::Q4_1
             | QuantType::Q5_0
+            | QuantType::Q5_1
             | QuantType::Q8_0
+            | QuantType::Q2_K
+            | QuantType::Q3_K
             | QuantType::Q4_K_M
             | QuantType::Q5_K
             | QuantType::Q6_K
+            | QuantType::IQ4_NL
+            | QuantType::IQ2_XXS
+            | QuantType::IQ2_XS
+            | QuantType::IQ2_S
+            | QuantType::IQ1_S
+            | QuantType::IQ1_M
+            | QuantType::IQ3_XXS
+            | QuantType::IQ3_S
+            | QuantType::IQ4_XS
             | QuantType::TQ1_0
             | QuantType::TQ2_0
     ) {
@@ -1341,14 +1392,31 @@ pub fn gemv_decode_projection_with_workers(
     }
 
     let (prepared, row_stride_bytes) = match quant {
-        QuantType::Q4_0 | QuantType::Q5_0 | QuantType::Q8_0 if cols % 32 == 0 => {
+        QuantType::Q4_0
+        | QuantType::Q4_1
+        | QuantType::Q5_0
+        | QuantType::Q5_1
+        | QuantType::Q8_0
+        | QuantType::IQ4_NL
+            if cols % 32 == 0 =>
+        {
             let stride = quant_row_stride_bytes(quant, cols)?;
             let q8 = scratch.ensure_q8_0(x_f32)?;
             (PreparedAct::Q8_0(q8), stride)
         }
-        QuantType::Q4_K_M
+        QuantType::Q2_K
+        | QuantType::Q3_K
+        | QuantType::Q4_K_M
         | QuantType::Q5_K
         | QuantType::Q6_K
+        | QuantType::IQ2_XXS
+        | QuantType::IQ2_XS
+        | QuantType::IQ2_S
+        | QuantType::IQ1_S
+        | QuantType::IQ1_M
+        | QuantType::IQ3_XXS
+        | QuantType::IQ3_S
+        | QuantType::IQ4_XS
         | QuantType::TQ1_0
         | QuantType::TQ2_0
             if cols % 256 == 0 =>
@@ -1362,11 +1430,24 @@ pub fn gemv_decode_projection_with_workers(
             (PreparedAct::DenseF32, stride)
         }
         QuantType::Q4_0
+        | QuantType::Q4_1
         | QuantType::Q5_0
+        | QuantType::Q5_1
         | QuantType::Q8_0
+        | QuantType::Q2_K
+        | QuantType::Q3_K
         | QuantType::Q4_K_M
         | QuantType::Q5_K
         | QuantType::Q6_K
+        | QuantType::IQ4_NL
+        | QuantType::IQ2_XXS
+        | QuantType::IQ2_XS
+        | QuantType::IQ2_S
+        | QuantType::IQ1_S
+        | QuantType::IQ1_M
+        | QuantType::IQ3_XXS
+        | QuantType::IQ3_S
+        | QuantType::IQ4_XS
         | QuantType::TQ1_0
         | QuantType::TQ2_0 => (PreparedAct::GenericRowDot, 0),
         other => {
@@ -1547,20 +1628,21 @@ mod tests {
         }
 
         // Unsupported quant fails closed
-        let q2_raw = [0_u8; 84];
-        let q2_view =
-            TensorView::from_bytes("bad.weight", QuantType::Q2_K, &[256, 1], 0, &q2_raw).unwrap();
+        let mxfp4_raw = [0_u8; 17];
+        let mxfp4_view =
+            TensorView::from_bytes("bad.weight", QuantType::MXFP4, &[32, 1], 0, &mxfp4_raw)
+                .unwrap();
         let mut x_256 = [0.5_f32; 256];
         x_256[0] = f32::NAN;
         let mut bad_out = [0.0_f32; 1];
         let err = gemv_decode_projection_with_workers(
             &mut bad_out,
-            &q2_view,
-            &x_256[..256],
+            &mxfp4_view,
+            &x_256[..32],
             &mut scratch,
             1,
         )
-        .expect_err("Q2_K must fail closed");
+        .expect_err("MXFP4 must fail closed");
         assert!(matches!(err, K3Error::CapabilityMismatch { .. }));
 
         // Non-finite activation element is scrubbed in dot_dense_row_zero_alloc

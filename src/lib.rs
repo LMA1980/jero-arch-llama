@@ -78,11 +78,28 @@ mod tests {
         assert!(recipe.supports_quant(QuantType::Q8_0));
         assert!(recipe.supports_quant(QuantType::Q4_0));
         assert!(recipe.supports_quant(QuantType::Q6_K));
+        assert!(recipe.supports_quant(QuantType::Q2_K));
+        assert!(recipe.supports_quant(QuantType::Q3_K));
+        assert!(recipe.supports_quant(QuantType::Q4_1));
+        assert!(recipe.supports_quant(QuantType::Q5_1));
+        assert!(recipe.supports_quant(QuantType::IQ4_NL));
+        for iq in [
+            QuantType::IQ2_XXS,
+            QuantType::IQ2_XS,
+            QuantType::IQ2_S,
+            QuantType::IQ1_S,
+            QuantType::IQ1_M,
+            QuantType::IQ3_XXS,
+            QuantType::IQ3_S,
+            QuantType::IQ4_XS,
+        ] {
+            assert!(recipe.supports_quant(iq), "expected {iq:?} supported");
+        }
         assert!(recipe.supports_quant(QuantType::F32));
         assert!(recipe.supports_quant(QuantType::F16));
         assert!(recipe.supports_quant(QuantType::BF16));
         assert!(!recipe.supports_quant(QuantType::TQ1_0));
-        assert!(!recipe.supports_quant(QuantType::Q2_K));
+        assert!(!recipe.supports_quant(QuantType::MXFP4));
         assert_eq!(recipe.recipe_version(), "1.0.0");
         assert_eq!(recipe.target_layouts(), &["native", "ime_tile_8x16"]);
 
@@ -765,18 +782,18 @@ mod tests {
         );
 
         // Verify unsupported quant NEVER silently fills zeros in LM head
-        let raw_q2k = [0_u8; 84];
-        let tensor_q2k =
-            TensorView::from_bytes("output.weight", QuantType::Q2_K, &[256, 1], 0, &raw_q2k)
+        let raw_mxfp4 = [0_u8; 17];
+        let tensor_mxfp4 =
+            TensorView::from_bytes("output.weight", QuantType::MXFP4, &[32, 1], 0, &raw_mxfp4)
                 .unwrap();
         let mut dummy_logits = [9.0_f32; 1];
         let err = project_lm_head_row_split(
             &mut dummy_logits,
-            &x_256,
-            &tensor_q2k,
+            &x_256[..32],
+            &tensor_mxfp4,
             &PhaseLayout::default(),
         )
-        .expect_err("Q2_K LM head must fail closed");
+        .expect_err("MXFP4 LM head must fail closed");
         assert!(matches!(err, K3Error::CapabilityMismatch { .. }));
     }
 
@@ -843,15 +860,15 @@ mod tests {
                 .validate_model(gguf_ok.metadata(), &gguf_ok),
             Err(K3Error::CapabilityMismatch { .. })
         ));
-        let q2k_raw = create_synthetic_gguf_v3_with_kvs(
+        let mxfp4_raw = create_synthetic_gguf_v3_with_kvs(
             "llama",
             32,
             &[],
-            &[("blk.0.attn_q.weight", QuantType::Q2_K, &[256, 1])],
+            &[("blk.0.attn_q.weight", QuantType::MXFP4, &[32, 1])],
         );
-        let q2k_meta = GgufFile::parse(&q2k_raw).unwrap();
+        let mxfp4_meta = GgufFile::parse(&mxfp4_raw).unwrap();
         assert!(matches!(
-            recipe_ok.validate_model(q2k_meta.metadata(), &TestWeights { tensors: vec![] }),
+            recipe_ok.validate_model(mxfp4_meta.metadata(), &TestWeights { tensors: vec![] }),
             Err(K3Error::CapabilityMismatch { .. })
         ));
 
@@ -1033,5 +1050,118 @@ mod tests {
             .expect_err("undersized ScratchWorkspace must fail closed");
         assert!(matches!(err, K3Error::TensorBoundsError { .. }));
         assert_eq!(tiny_ctx.position(), before_pos);
+    }
+
+    #[test]
+    fn test_llama_norm_cache_avoids_repeated_1d_decode() {
+        let mut norm_bytes = Vec::with_capacity(64 * 4);
+        for i in 0..64 {
+            #[expect(clippy::cast_precision_loss, reason = "small bounded index")]
+            let v = 0.75 + (i as f32) * 0.01;
+            norm_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let view = TensorView::from_bytes(
+            "blk.0.attn_norm.weight",
+            QuantType::F32,
+            &[64],
+            0,
+            &norm_bytes,
+        )
+        .unwrap();
+        let first = get_or_decode_1d_f32(&view, 64, true).unwrap();
+        let count_after_first = thread_decode_1d_count();
+        let second = get_or_decode_1d_f32(&view, 64, true).unwrap();
+        assert_eq!(
+            thread_decode_1d_count(),
+            count_after_first,
+            "1D RMSNorm lookup must hit cache without re-decoding"
+        );
+        assert_eq!(first.as_slice(), second.as_slice());
+    }
+
+    #[cfg(feature = "with-kernels")]
+    #[test]
+    fn test_llama_iq_and_k_quant_cached_gemv_and_prequant_batch() {
+        let quants = [
+            QuantType::Q2_K,
+            QuantType::Q3_K,
+            QuantType::Q4_1,
+            QuantType::Q5_1,
+            QuantType::IQ4_NL,
+            QuantType::IQ2_XXS,
+            QuantType::IQ2_XS,
+            QuantType::IQ2_S,
+            QuantType::IQ1_S,
+            QuantType::IQ1_M,
+            QuantType::IQ3_XXS,
+            QuantType::IQ3_S,
+            QuantType::IQ4_XS,
+        ];
+        let cols = 256_usize;
+        let rows = 8_usize;
+        let m = 4_usize;
+        let mut x_batch = vec![0.0_f32; m * cols];
+        for (i, val) in x_batch.iter_mut().enumerate() {
+            #[expect(clippy::cast_precision_loss, reason = "bounded test pattern")]
+            {
+                *val = (((i * 7 + 3) % 19) as f32 - 9.0) * 0.05;
+            }
+        }
+        let mut prequant = jero_kernels_rvv::PreQuantizedInput::new();
+        prequant.begin_batch(m, cols);
+
+        for quant in quants {
+            let blk_elems = quant.block_elements();
+            let blk_bytes = quant.block_bytes();
+            let row_bytes = (cols / blk_elems) * blk_bytes;
+            let mut raw = vec![0_u8; rows * row_bytes];
+            for (idx, byte) in raw.iter_mut().enumerate() {
+                #[expect(clippy::cast_possible_truncation, reason = "bounded byte pattern")]
+                {
+                    *byte = ((idx * 13 + 5) & 0x3F) as u8;
+                }
+            }
+            for r in 0..rows {
+                for b in 0..(cols / blk_elems) {
+                    let off = r * row_bytes + b * blk_bytes;
+                    raw[off..off + 2].copy_from_slice(&0x3800_u16.to_le_bytes());
+                }
+            }
+            let shape = [cols, rows];
+            let view = TensorView::from_bytes("w.test", quant, &shape, 0, &raw).unwrap();
+            let cached = CachedMatrix::repack(&view, rows, cols).unwrap();
+            let mut batch_out = vec![0.0_f32; m * rows];
+            cached
+                .project_batch_with_act_and_prequant(
+                    &mut batch_out,
+                    &x_batch,
+                    None,
+                    Some(&mut prequant),
+                    m,
+                    false,
+                )
+                .unwrap();
+            assert!(
+                batch_out.iter().all(|v| v.is_finite()),
+                "{quant:?} non-finite batch output"
+            );
+
+            let mut gemv_out = vec![0.0_f32; rows];
+            let mut scratch =
+                jero_core::ScratchWorkspace::new(DecodeActQ8View::scratch_bytes_for_row(cols))
+                    .unwrap();
+            let scope = scratch.scope();
+            let act_view =
+                DecodeActQ8View::quantize_row_in_scope(&x_batch[..cols], &scope).unwrap();
+            cached
+                .gemv_with_act_view(&mut gemv_out, &act_view, false)
+                .unwrap();
+            for (r, (&g, &b)) in gemv_out.iter().zip(&batch_out[..rows]).enumerate() {
+                assert!(
+                    g.is_finite() && (g - b).abs() < 1.0e-3,
+                    "{quant:?} row {r} gemv={g} vs prequant_batch={b}"
+                );
+            }
+        }
     }
 }
