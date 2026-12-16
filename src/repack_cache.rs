@@ -1536,9 +1536,6 @@ const fn uses_streaming_quant(quant: QuantType) -> bool {
             | QuantType::IQ3_S
             | QuantType::IQ4_XS
     );
-    if is_iq {
-        return true;
-    }
     #[cfg(not(feature = "with-kernels"))]
     if matches!(
         quant,
@@ -1546,7 +1543,7 @@ const fn uses_streaming_quant(quant: QuantType) -> bool {
     ) {
         return true;
     }
-    false
+    is_iq
 }
 
 /// Cached `128-byte`-aligned representation of a weight matrix (`[rows, cols]`).
