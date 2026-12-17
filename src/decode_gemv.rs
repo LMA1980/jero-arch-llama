@@ -1476,6 +1476,12 @@ pub fn gemv_decode_projection_with_workers(
         x_f32,
         act: prepared,
     };
+    #[cfg(all(feature = "with-kernels", not(miri)))]
+    if matches!(prepared, PreparedAct::Q8_0(_) | PreparedAct::Q8K(_))
+        && workers == rayon::current_num_threads().max(1)
+    {
+        return eval_gemv_chunk(output, &ctx, 0);
+    }
     recurse_gemv_4_aligned(output, &ctx, 0, min_chunk_rows, workers)
 }
 

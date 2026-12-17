@@ -101,8 +101,138 @@ use crate::repack_cache::{
     quant_block_geometry, resolve_2d_dims, set_active_model_anchor, store_fallback_geometry,
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CachedRopeScalingKey {
+    None,
+    Linear(u32),
+    Llama3Smooth {
+        factor: u32,
+        low: u32,
+        high: u32,
+        orig_ctx: usize,
+    },
+    LongRope {
+        is_long: bool,
+        orig_ctx: usize,
+        len: usize,
+        fingerprint: u64,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CachedInvFreqKey {
+    rotary_dim: usize,
+    theta_bits: u32,
+    scaling: CachedRopeScalingKey,
+}
+
+impl CachedInvFreqKey {
+    fn from_params(
+        rotary_dim: usize,
+        theta: f32,
+        scaling: Option<&RopeScalingConfig>,
+        seq_len: usize,
+    ) -> Self {
+        let scaling_key = match scaling {
+            None => CachedRopeScalingKey::None,
+            Some(RopeScalingConfig::Linear { factor }) => {
+                CachedRopeScalingKey::Linear(factor.to_bits())
+            }
+            Some(RopeScalingConfig::Llama3Smooth {
+                factor,
+                low_freq_factor,
+                high_freq_factor,
+                original_max_position_embeddings,
+            }) => CachedRopeScalingKey::Llama3Smooth {
+                factor: factor.to_bits(),
+                low: low_freq_factor.to_bits(),
+                high: high_freq_factor.to_bits(),
+                orig_ctx: *original_max_position_embeddings,
+            },
+            Some(RopeScalingConfig::LongRope {
+                short_factor,
+                long_factor,
+                original_max_position_embeddings,
+            }) => {
+                let is_long = seq_len > *original_max_position_embeddings;
+                let active = if is_long { long_factor } else { short_factor };
+                let mut fp = 0xcbf2_9ce4_8422_2325_u64;
+                for &v in active {
+                    fp ^= u64::from(v.to_bits());
+                    fp = fp.wrapping_mul(0x0100_0000_01b3);
+                }
+                CachedRopeScalingKey::LongRope {
+                    is_long,
+                    orig_ctx: *original_max_position_embeddings,
+                    len: active.len(),
+                    fingerprint: fp,
+                }
+            }
+        };
+        Self {
+            rotary_dim,
+            theta_bits: theta.to_bits(),
+            scaling: scaling_key,
+        }
+    }
+}
+
 thread_local! {
     static FALLBACK_DECODE_SCRATCH: RefCell<Option<ScratchWorkspace>> = const { RefCell::new(None) };
+    static LLAMA_INV_FREQ_CACHE: RefCell<Option<(CachedInvFreqKey, Vec<f32>)>> = const { RefCell::new(None) };
+}
+
+fn fill_inv_freq_cached(
+    rotary_dim: usize,
+    theta: f32,
+    scaling: Option<&RopeScalingConfig>,
+    seq_len: usize,
+    out: &mut [f32],
+) -> Result<(), K3Error> {
+    let key = CachedInvFreqKey::from_params(rotary_dim, theta, scaling, seq_len);
+    let hit = LLAMA_INV_FREQ_CACHE.with(|cell| {
+        let borrow = cell.borrow();
+        if let Some((k, cached)) = borrow.as_ref()
+            && *k == key
+            && cached.len() == out.len()
+        {
+            out.copy_from_slice(cached);
+            true
+        } else {
+            false
+        }
+    });
+    if hit {
+        return Ok(());
+    }
+    fill_inv_freq_compat(rotary_dim, theta, scaling, seq_len, out)?;
+    LLAMA_INV_FREQ_CACHE.with(|cell| {
+        *cell.borrow_mut() = Some((key, out.to_vec()));
+    });
+    Ok(())
+}
+
+fn get_or_compute_inv_freq_vec(
+    rotary_dim: usize,
+    theta: f32,
+    scaling: Option<&RopeScalingConfig>,
+    seq_len: usize,
+) -> Result<Vec<f32>, K3Error> {
+    let key = CachedInvFreqKey::from_params(rotary_dim, theta, scaling, seq_len);
+    if let Some(cached) = LLAMA_INV_FREQ_CACHE.with(|cell| {
+        let borrow = cell.borrow();
+        borrow
+            .as_ref()
+            .filter(|(k, _)| *k == key)
+            .map(|(_, v)| v.clone())
+    }) {
+        return Ok(cached);
+    }
+    let computed = precompute_inv_freq_compat(rotary_dim, theta, scaling, seq_len)?;
+    LLAMA_INV_FREQ_CACHE.with(|cell| {
+        *cell.borrow_mut() = Some((key, computed.clone()));
+    });
+    Ok(computed)
 }
 
 /// Llama and Qwen2 architecture recipe implementation.
@@ -847,7 +977,7 @@ impl LlamaRecipe {
         let inv_freq = scope.alloc_f32(half_rotary)?;
         let rope_cos = scope.alloc_f32(half_rotary)?;
         let rope_sin = scope.alloc_f32(half_rotary)?;
-        fill_inv_freq_compat(
+        fill_inv_freq_cached(
             geom.rotary_dim,
             self.rope_theta,
             self.rope_scaling.as_ref(),
@@ -1657,7 +1787,7 @@ impl LlamaRecipe {
             cache.is_none(),
         )?;
 
-        let inv_freq = precompute_inv_freq_compat(
+        let inv_freq = get_or_compute_inv_freq_vec(
             geom.rotary_dim,
             self.rope_theta,
             self.rope_scaling.as_ref(),
