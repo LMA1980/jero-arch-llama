@@ -1430,15 +1430,15 @@ pub fn gemv_decode_projection_with_workers(
             (PreparedAct::DenseF32, stride)
         }
         QuantType::Q4_0
-        | QuantType::Q4_1
         | QuantType::Q5_0
-        | QuantType::Q5_1
         | QuantType::Q8_0
-        | QuantType::Q2_K
-        | QuantType::Q3_K
         | QuantType::Q4_K_M
         | QuantType::Q5_K
-        | QuantType::Q6_K
+        | QuantType::Q6_K => (PreparedAct::GenericRowDot, 0),
+        QuantType::Q4_1
+        | QuantType::Q5_1
+        | QuantType::Q2_K
+        | QuantType::Q3_K
         | QuantType::IQ4_NL
         | QuantType::IQ2_XXS
         | QuantType::IQ2_XS
@@ -1449,7 +1449,11 @@ pub fn gemv_decode_projection_with_workers(
         | QuantType::IQ3_S
         | QuantType::IQ4_XS
         | QuantType::TQ1_0
-        | QuantType::TQ2_0 => (PreparedAct::GenericRowDot, 0),
+        | QuantType::TQ2_0
+            if cfg!(feature = "with-kernels") =>
+        {
+            (PreparedAct::GenericRowDot, 0)
+        }
         other => {
             return Err(K3Error::CapabilityMismatch {
                 architecture: "llama".to_owned(),

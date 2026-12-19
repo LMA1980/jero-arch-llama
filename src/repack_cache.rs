@@ -1720,6 +1720,23 @@ impl CachedMatrix {
         act: &DecodeActQ8View<'_>,
         parallel: bool,
     ) -> Result<(), K3Error> {
+        self.gemv_with_act_view_and_q8_scratch(output, act, None, parallel)
+    }
+
+    /// Executes single-token GEMV (`[1, cols] x [rows, cols]^T -> [rows]`) over a reusable
+    /// [`DecodeActQ8View`], optionally reusing caller-provided [`crate::decode_gemv::DecodeQ8Scratch`]
+    /// so sibling `StreamingQuant` projections share quantized `BlockQ8_0` / `BlockQ8K` activations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`K3Error::TensorBoundsError`] when dimensions do not match `self.rows()` / `self.cols()`.
+    pub fn gemv_with_act_view_and_q8_scratch(
+        &self,
+        output: &mut [f32],
+        act: &DecodeActQ8View<'_>,
+        q8_scratch: Option<&mut crate::decode_gemv::DecodeQ8Scratch<'_>>,
+        parallel: bool,
+    ) -> Result<(), K3Error> {
         let input = act.raw_f32();
         if output.len() != self.rows || input.len() != self.cols {
             return Err(K3Error::TensorBoundsError {
@@ -1754,9 +1771,15 @@ impl CachedMatrix {
                 } else {
                     1
                 };
-                crate::decode_gemv::gemv_decode_projection_with_thread_scratch(
-                    output, &view, input, workers,
-                )
+                if let Some(scratch) = q8_scratch {
+                    crate::decode_gemv::gemv_decode_projection_with_workers(
+                        output, &view, input, scratch, workers,
+                    )
+                } else {
+                    crate::decode_gemv::gemv_decode_projection_with_thread_scratch(
+                        output, &view, input, workers,
+                    )
+                }
             }
             CachedStorage::Repacked(repacked) => {
                 run_repacked_gemv_view_panels(repacked, output, &act.view, self.rows, parallel)
@@ -2169,7 +2192,7 @@ fn project_streaming_quant(
 ) -> Result<(), K3Error> {
     let dims = [cols, rows];
     let view = TensorView::from_bytes("CachedMatrix", quant, &dims, 0, raw)?;
-    if m < 4 {
+    if m < 4 && prequant.is_none() {
         let workers = if parallel && !cfg!(miri) {
             rayon::current_num_threads().max(1)
         } else {

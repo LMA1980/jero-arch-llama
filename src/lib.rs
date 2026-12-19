@@ -78,12 +78,12 @@ mod tests {
         assert!(recipe.supports_quant(QuantType::Q8_0));
         assert!(recipe.supports_quant(QuantType::Q4_0));
         assert!(recipe.supports_quant(QuantType::Q6_K));
-        assert!(recipe.supports_quant(QuantType::Q2_K));
-        assert!(recipe.supports_quant(QuantType::Q3_K));
-        assert!(recipe.supports_quant(QuantType::Q4_1));
-        assert!(recipe.supports_quant(QuantType::Q5_1));
-        assert!(recipe.supports_quant(QuantType::IQ4_NL));
-        for iq in [
+        for kq in [
+            QuantType::Q2_K,
+            QuantType::Q3_K,
+            QuantType::Q4_1,
+            QuantType::Q5_1,
+            QuantType::IQ4_NL,
             QuantType::IQ2_XXS,
             QuantType::IQ2_XS,
             QuantType::IQ2_S,
@@ -93,7 +93,12 @@ mod tests {
             QuantType::IQ3_S,
             QuantType::IQ4_XS,
         ] {
-            assert!(recipe.supports_quant(iq), "expected {iq:?} supported");
+            assert_eq!(
+                recipe.supports_quant(kq),
+                cfg!(feature = "with-kernels"),
+                "unexpected supports_quant({kq:?}) for with-kernels={}",
+                cfg!(feature = "with-kernels")
+            );
         }
         assert!(recipe.supports_quant(QuantType::F32));
         assert!(recipe.supports_quant(QuantType::F16));

@@ -1023,11 +1023,13 @@ impl LlamaRecipe {
             )?;
 
             if let Some(lc) = layer_cache {
+                q8_scratch.invalidate();
                 let qkv_act = DecodeActQ8View::quantize_row_in_scope(norm, scope)?;
                 project_decode_step_matrix(
                     q,
                     &keys.attn_q,
                     &qkv_act,
+                    &mut q8_scratch,
                     geom.total_q,
                     geom.hidden_dim,
                     weights,
@@ -1050,6 +1052,7 @@ impl LlamaRecipe {
                     k,
                     &keys.attn_k,
                     &qkv_act,
+                    &mut q8_scratch,
                     geom.total_kv,
                     geom.hidden_dim,
                     weights,
@@ -1072,6 +1075,7 @@ impl LlamaRecipe {
                     v,
                     &keys.attn_v,
                     &qkv_act,
+                    &mut q8_scratch,
                     geom.total_kv,
                     geom.hidden_dim,
                     weights,
@@ -1192,11 +1196,13 @@ impl LlamaRecipe {
             )?;
 
             if let Some(lc) = layer_cache {
+                q8_scratch.invalidate();
                 let o_act = DecodeActQ8View::quantize_row_in_scope(attn_out, scope)?;
                 project_decode_step_matrix(
                     proj_hidden,
                     &keys.attn_output,
                     &o_act,
+                    &mut q8_scratch,
                     geom.hidden_dim,
                     geom.total_q,
                     weights,
@@ -1259,11 +1265,13 @@ impl LlamaRecipe {
             )?;
 
             if let Some(lc) = layer_cache {
+                q8_scratch.invalidate();
                 let ffn_act_view = DecodeActQ8View::quantize_row_in_scope(norm, scope)?;
                 project_decode_step_matrix(
                     gate,
                     &keys.ffn_gate,
                     &ffn_act_view,
+                    &mut q8_scratch,
                     geom.ffn_dim,
                     geom.hidden_dim,
                     weights,
@@ -1275,6 +1283,7 @@ impl LlamaRecipe {
                     up,
                     &keys.ffn_up,
                     &ffn_act_view,
+                    &mut q8_scratch,
                     geom.ffn_dim,
                     geom.hidden_dim,
                     weights,
@@ -1284,11 +1293,13 @@ impl LlamaRecipe {
                 )?;
                 swiglu_compat(ffn_act, gate, up)?;
 
+                q8_scratch.invalidate();
                 let down_act = DecodeActQ8View::quantize_row_in_scope(ffn_act, scope)?;
                 project_decode_step_matrix(
                     proj_hidden,
                     &keys.ffn_down,
                     &down_act,
+                    &mut q8_scratch,
                     geom.hidden_dim,
                     geom.ffn_dim,
                     weights,
@@ -2107,25 +2118,28 @@ impl ArchRecipe for LlamaRecipe {
                 | QuantType::F16
                 | QuantType::BF16
                 | QuantType::Q4_0
-                | QuantType::Q4_1
                 | QuantType::Q5_0
-                | QuantType::Q5_1
                 | QuantType::Q8_0
-                | QuantType::Q2_K
-                | QuantType::Q3_K
                 | QuantType::Q4_K_M
                 | QuantType::Q5_K
                 | QuantType::Q6_K
-                | QuantType::IQ4_NL
-                | QuantType::IQ2_XXS
-                | QuantType::IQ2_XS
-                | QuantType::IQ2_S
-                | QuantType::IQ1_S
-                | QuantType::IQ1_M
-                | QuantType::IQ3_XXS
-                | QuantType::IQ3_S
-                | QuantType::IQ4_XS
-        )
+        ) || (cfg!(feature = "with-kernels")
+            && matches!(
+                quant,
+                QuantType::Q4_1
+                    | QuantType::Q5_1
+                    | QuantType::Q2_K
+                    | QuantType::Q3_K
+                    | QuantType::IQ4_NL
+                    | QuantType::IQ2_XXS
+                    | QuantType::IQ2_XS
+                    | QuantType::IQ2_S
+                    | QuantType::IQ1_S
+                    | QuantType::IQ1_M
+                    | QuantType::IQ3_XXS
+                    | QuantType::IQ3_S
+                    | QuantType::IQ4_XS
+            ))
     }
 
     fn validate_model(
@@ -2418,6 +2432,7 @@ fn project_decode_step_matrix(
     out: &mut [f32],
     tensor_name: &str,
     act_view: &DecodeActQ8View<'_>,
+    q8_scratch: &mut DecodeQ8Scratch<'_>,
     expected_rows: usize,
     expected_cols: usize,
     weights: &dyn ModelWeights,
@@ -2439,7 +2454,7 @@ fn project_decode_step_matrix(
                 ),
             });
         }
-        return cached.gemv_with_act_view(out, act_view, true);
+        return cached.gemv_with_act_view_and_q8_scratch(out, act_view, Some(q8_scratch), true);
     }
     if weights.tensor_count() > 0 || weights.contains_tensor(tensor_name) {
         let tensor = weights.tensor(tensor_name)?;
@@ -2454,7 +2469,7 @@ fn project_decode_step_matrix(
             });
         }
         let cached = get_or_repack(&tensor, rows, cols)?;
-        return cached.gemv_with_act_view(out, act_view, true);
+        return cached.gemv_with_act_view_and_q8_scratch(out, act_view, Some(q8_scratch), true);
     }
     if synthetic_mode {
         fill_synthetic_proj(
