@@ -1169,4 +1169,139 @@ mod tests {
             }
         }
     }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end llama4 MoE validation, cache, prefill, and decode parity test"
+    )]
+    #[test]
+    fn test_llama4_moe_streaming_validation_cache_and_parity() {
+        let h = 8_usize;
+        let f = 6_usize;
+        let n_exps = 4_usize;
+        let vocab = 12_usize;
+        let mut raw = create_synthetic_gguf_v3_with_kvs(
+            "llama4",
+            h,
+            &[
+                ("llama4.block_count", GgufValue::Uint32(1)),
+                ("llama4.embedding_length", GgufValue::Uint32(8)),
+                ("llama4.feed_forward_length", GgufValue::Uint32(6)),
+                ("llama4.attention.head_count", GgufValue::Uint32(2)),
+                ("llama4.attention.head_count_kv", GgufValue::Uint32(2)),
+                ("llama4.attention.key_length", GgufValue::Uint32(4)),
+                ("llama4.expert_count", GgufValue::Uint32(4)),
+                ("llama4.expert_used_count", GgufValue::Uint32(1)),
+                ("llama4.expert_feed_forward_length", GgufValue::Uint32(6)),
+            ],
+            &[
+                ("token_embd.weight", QuantType::F32, &[h, vocab]),
+                ("output_norm.weight", QuantType::F32, &[h]),
+                ("output.weight", QuantType::F32, &[h, vocab]),
+                ("blk.0.attn_norm.weight", QuantType::F32, &[h]),
+                ("blk.0.attn_q.weight", QuantType::F32, &[h, h]),
+                ("blk.0.attn_k.weight", QuantType::F32, &[h, h]),
+                ("blk.0.attn_v.weight", QuantType::F32, &[h, h]),
+                ("blk.0.attn_output.weight", QuantType::F32, &[h, h]),
+                ("blk.0.ffn_norm.weight", QuantType::F32, &[h]),
+                ("blk.0.ffn_gate_inp.weight", QuantType::F32, &[h, n_exps]),
+                (
+                    "blk.0.ffn_gate_exps.weight",
+                    QuantType::F32,
+                    &[h, f, n_exps],
+                ),
+                ("blk.0.ffn_up_exps.weight", QuantType::F32, &[h, f, n_exps]),
+                (
+                    "blk.0.ffn_down_exps.weight",
+                    QuantType::F32,
+                    &[f, h, n_exps],
+                ),
+                ("blk.0.ffn_gate_shexp.weight", QuantType::F32, &[h, f]),
+                ("blk.0.ffn_up_shexp.weight", QuantType::F32, &[h, f]),
+                ("blk.0.ffn_down_shexp.weight", QuantType::F32, &[f, h]),
+            ],
+        );
+        let parsed_ro = GgufFile::parse(&raw).unwrap();
+        let descs = parsed_ro.metadata().tensors().to_vec();
+        for (ti, desc) in descs.iter().enumerate() {
+            let off = desc.absolute_offset();
+            let floats = desc.num_elements();
+            for j in 0..floats {
+                #[expect(clippy::cast_precision_loss, reason = "small bounded test values")]
+                let val = if desc.name().ends_with("norm.weight") {
+                    1.0_f32
+                } else {
+                    (((ti * 31 + j * 17) % 19) as f32 - 9.0) * 0.03
+                };
+                raw[off + j * 4..off + (j + 1) * 4].copy_from_slice(&val.to_le_bytes());
+            }
+        }
+        let gguf = GgufFile::parse(&raw).unwrap();
+        let recipe = LlamaRecipe::from_gguf(&gguf).unwrap();
+        assert_eq!(recipe.expert_count, n_exps);
+        assert_eq!(recipe.expert_used_count, 1);
+        assert_eq!(recipe.expert_ffn_dim, f);
+        recipe.validate_model(gguf.metadata(), &gguf).unwrap();
+
+        let cache = ModelRepackCache::build("llama4", 1, h, f, h, h, vocab, &gguf).unwrap();
+        assert!(cache.layer(0).unwrap().moe.is_some());
+        assert!(
+            cache
+                .layer(0)
+                .unwrap()
+                .moe
+                .as_ref()
+                .unwrap()
+                .has_shared_expert
+        );
+
+        for top_k in [1_usize, 2_usize] {
+            let mut r = recipe.clone();
+            r.expert_used_count = top_k;
+
+            let mut logits_cached = vec![0.0_f32; vocab];
+            let mut kv_cached = vec![0.0_f32; 2 * 8 * h];
+            let mut ctx_cached =
+                ExecutionContext::new(&[1, 2], 8, &mut logits_cached, &mut kv_cached).unwrap();
+            r.prefill_step_with_cache(&mut ctx_cached, &gguf, &cache)
+                .unwrap();
+
+            let mut logits_direct = vec![0.0_f32; vocab];
+            let mut kv_direct = vec![0.0_f32; 2 * 8 * h];
+            let mut ctx_direct =
+                ExecutionContext::new(&[1, 2], 8, &mut logits_direct, &mut kv_direct).unwrap();
+            r.prefill_step(&mut ctx_direct, &gguf).unwrap();
+
+            assert!(ctx_cached.logits().iter().all(|v| v.is_finite()));
+            for (i, (&c, &d)) in ctx_cached
+                .logits()
+                .iter()
+                .zip(ctx_direct.logits())
+                .enumerate()
+            {
+                assert!(
+                    (c - d).abs() < 1.0e-5,
+                    "top_k={top_k} prefill logit[{i}] cached={c} direct={d}"
+                );
+            }
+
+            // Decode parity (cached vs direct).
+            ctx_cached.prepare_decode(3).unwrap();
+            r.decode_step_with_cache(&mut ctx_cached, &gguf, &cache)
+                .unwrap();
+            ctx_direct.prepare_decode(3).unwrap();
+            r.decode_step(&mut ctx_direct, &gguf).unwrap();
+            for (i, (&c, &d)) in ctx_cached
+                .logits()
+                .iter()
+                .zip(ctx_direct.logits())
+                .enumerate()
+            {
+                assert!(
+                    (c - d).abs() < 1.0e-5,
+                    "top_k={top_k} decode logit[{i}] cached={c} direct={d}"
+                );
+            }
+        }
+    }
 }

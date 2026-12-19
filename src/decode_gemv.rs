@@ -54,10 +54,24 @@ pub struct LayerTensorKeys {
     pub ffn_up: String,
     /// `blk.{layer}.ffn_down.weight`
     pub ffn_down: String,
+    /// `blk.{layer}.ffn_gate_inp.weight` (`MoE` router projection)
+    pub ffn_gate_inp: String,
+    /// `blk.{layer}.ffn_gate_exps.weight` (3D stacked `MoE` gate experts)
+    pub ffn_gate_exps: String,
+    /// `blk.{layer}.ffn_up_exps.weight` (3D stacked `MoE` up experts)
+    pub ffn_up_exps: String,
+    /// `blk.{layer}.ffn_down_exps.weight` (3D stacked `MoE` down experts)
+    pub ffn_down_exps: String,
+    /// `blk.{layer}.ffn_gate_shexp.weight` (shared expert gate projection)
+    pub ffn_gate_shexp: String,
+    /// `blk.{layer}.ffn_up_shexp.weight` (shared expert up projection)
+    pub ffn_up_shexp: String,
+    /// `blk.{layer}.ffn_down_shexp.weight` (shared expert down projection)
+    pub ffn_down_shexp: String,
 }
 
 impl LayerTensorKeys {
-    /// Formats all 13 tensor key names once for layer index `layer`.
+    /// Formats all tensor key names once for layer index `layer`.
     #[must_use]
     pub fn for_layer(layer: usize) -> Self {
         Self {
@@ -74,6 +88,13 @@ impl LayerTensorKeys {
             ffn_gate: format!("blk.{layer}.ffn_gate.weight"),
             ffn_up: format!("blk.{layer}.ffn_up.weight"),
             ffn_down: format!("blk.{layer}.ffn_down.weight"),
+            ffn_gate_inp: format!("blk.{layer}.ffn_gate_inp.weight"),
+            ffn_gate_exps: format!("blk.{layer}.ffn_gate_exps.weight"),
+            ffn_up_exps: format!("blk.{layer}.ffn_up_exps.weight"),
+            ffn_down_exps: format!("blk.{layer}.ffn_down_exps.weight"),
+            ffn_gate_shexp: format!("blk.{layer}.ffn_gate_shexp.weight"),
+            ffn_up_shexp: format!("blk.{layer}.ffn_up_shexp.weight"),
+            ffn_down_shexp: format!("blk.{layer}.ffn_down_shexp.weight"),
         }
     }
 }
@@ -159,6 +180,7 @@ pub fn probe_live_layer_count(weights: &dyn ModelWeights, upper: usize) -> usize
         let has_layer = weights.contains_tensor(&entry.attn_norm)
             || weights.contains_tensor(&entry.attn_q)
             || weights.contains_tensor(&entry.ffn_gate)
+            || weights.contains_tensor(&entry.ffn_gate_exps)
             || weights.contains_tensor(&entry.attn_output);
         if has_layer {
             probed = layer + 1;

@@ -2328,6 +2328,22 @@ where
     }
 }
 
+/// Cached `MoE` router and metadata for a `llama4` `MoE` layer.
+///
+/// Stacked 3D expert tensors (`blk.{l}.ffn_{gate,up,down}_exps.weight`) are streamed zero-copy
+/// directly from `ModelWeights` during execution so large `MoE` models never expand heap memory.
+#[derive(Debug, Clone)]
+pub struct LayerMoeCache {
+    /// Total number of routed experts in `blk.{l}.ffn_*_exps.weight`.
+    pub expert_count: usize,
+    /// Intermediate dimension per routed expert (`exp_ffn_dim`).
+    pub expert_ffn_dim: usize,
+    /// Cached router weight projection `blk.{l}.ffn_gate_inp.weight` (`[expert_count, hidden_dim]`).
+    pub router: Arc<CachedMatrix>,
+    /// Whether `wgate`/`wup`/`wdown` hold shared expert (`*_shexp`) projections for this layer.
+    pub has_shared_expert: bool,
+}
+
 /// Pre-repacked per-layer weights and `128-byte`-aligned 1D `RMSNorm` / bias vectors owned by a [`ModelRepackCache`].
 #[derive(Debug, Clone)]
 pub struct LayerRepackCache {
@@ -2351,12 +2367,14 @@ pub struct LayerRepackCache {
     pub attn_v_bias: Option<Aligned128F32>,
     /// Pre-decoded optional attention output bias `blk.{l}.attn_output.bias` (`128-byte`-aligned).
     pub attn_output_bias: Option<Aligned128F32>,
-    /// Repacked `SwiGLU` gate projection `blk.{l}.ffn_gate.weight`.
+    /// Repacked `SwiGLU` gate projection (`ffn_gate.weight` or `ffn_gate_shexp.weight`).
     pub wgate: Arc<CachedMatrix>,
-    /// Repacked `SwiGLU` up projection `blk.{l}.ffn_up.weight`.
+    /// Repacked `SwiGLU` up projection (`ffn_up.weight` or `ffn_up_shexp.weight`).
     pub wup: Arc<CachedMatrix>,
-    /// Repacked `SwiGLU` down projection `blk.{l}.ffn_down.weight`.
+    /// Repacked `SwiGLU` down projection (`ffn_down.weight` or `ffn_down_shexp.weight`).
     pub wdown: Arc<CachedMatrix>,
+    /// Optional `MoE` routing cache when the layer uses stacked `*_exps` tensors.
+    pub moe: Option<LayerMoeCache>,
 }
 
 /// LM head weight retention mode inside a [`ModelRepackCache`].
@@ -2448,9 +2466,8 @@ impl ModelRepackCache {
             let bias_value = decode_optional_1d(weights, &keys.attn_v_bias, total_kv)?;
             let bias_output = decode_optional_1d(weights, &keys.attn_output_bias, hidden_dim)?;
 
-            let wgate = repack_checked_2d(weights, &keys.ffn_gate, hidden_dim, ffn_dim)?;
-            let wup = repack_checked_2d(weights, &keys.ffn_up, hidden_dim, ffn_dim)?;
-            let wdown = repack_checked_2d(weights, &keys.ffn_down, ffn_dim, hidden_dim)?;
+            let (wgate, wup, wdown, moe) =
+                build_layer_ffn_cache(weights, keys, l, hidden_dim, ffn_dim)?;
 
             layers.push(LayerRepackCache {
                 attn_norm,
@@ -2466,6 +2483,7 @@ impl ModelRepackCache {
                 wgate,
                 wup,
                 wdown,
+                moe,
             });
         }
 
@@ -2617,16 +2635,127 @@ impl ModelRepackCache {
             total += l.wq.aligned_bytes()
                 + l.wk.aligned_bytes()
                 + l.wv.aligned_bytes()
-                + l.wo.aligned_bytes()
-                + l.wgate.aligned_bytes()
-                + l.wup.aligned_bytes()
-                + l.wdown.aligned_bytes();
+                + l.wo.aligned_bytes();
+            if let Some(ref moe) = l.moe {
+                total += moe.router.aligned_bytes();
+                if moe.has_shared_expert {
+                    total +=
+                        l.wgate.aligned_bytes() + l.wup.aligned_bytes() + l.wdown.aligned_bytes();
+                }
+            } else {
+                total += l.wgate.aligned_bytes() + l.wup.aligned_bytes() + l.wdown.aligned_bytes();
+            }
         }
         if let LmHeadCache::Repacked(ref lm) = self.lm_head {
             total += lm.aligned_bytes();
         }
         total
     }
+}
+
+type LayerFfnCacheTuple = (
+    Arc<CachedMatrix>,
+    Arc<CachedMatrix>,
+    Arc<CachedMatrix>,
+    Option<LayerMoeCache>,
+);
+
+fn build_layer_ffn_cache(
+    weights: &dyn ModelWeights,
+    keys: &crate::decode_gemv::LayerTensorKeys,
+    layer_idx: usize,
+    hidden_dim: usize,
+    ffn_dim: usize,
+) -> Result<LayerFfnCacheTuple, K3Error> {
+    if !weights.contains_tensor(&keys.ffn_gate_exps) {
+        return Ok((
+            repack_checked_2d(weights, &keys.ffn_gate, hidden_dim, ffn_dim)?,
+            repack_checked_2d(weights, &keys.ffn_up, hidden_dim, ffn_dim)?,
+            repack_checked_2d(weights, &keys.ffn_down, ffn_dim, hidden_dim)?,
+            None,
+        ));
+    }
+    let gate_exps = weights.tensor(&keys.ffn_gate_exps)?;
+    let (exp_ffn_dim, exp_count) = validate_3d_expert(&gate_exps, hidden_dim)?;
+    let up_exps = weights.tensor(&keys.ffn_up_exps)?;
+    let (up_ffn, up_count) = validate_3d_expert(&up_exps, hidden_dim)?;
+    let down_exps = weights.tensor(&keys.ffn_down_exps)?;
+    let (down_out, down_count) = validate_3d_expert(&down_exps, exp_ffn_dim)?;
+    if up_ffn != exp_ffn_dim
+        || up_count != exp_count
+        || down_out != hidden_dim
+        || down_count != exp_count
+    {
+        return Err(K3Error::TensorBoundsError {
+            tensor_name: keys.ffn_gate_exps.clone(),
+            offset: gate_exps.offset(),
+            byte_len: gate_exps.byte_len(),
+            buffer_len: gate_exps.as_bytes().len(),
+            reason: format!(
+                "MoE expert tensor shape mismatch on layer {layer_idx}: gate=({hidden_dim},{exp_ffn_dim},{exp_count}), up=({hidden_dim},{up_ffn},{up_count}), down=({exp_ffn_dim},{down_out},{down_count})"
+            ),
+        });
+    }
+    let router = repack_checked_2d(weights, &keys.ffn_gate_inp, hidden_dim, exp_count)?;
+    let has_shared_expert = weights.contains_tensor(&keys.ffn_gate_shexp);
+    let (shexp_gate, shexp_up, shexp_down) = if has_shared_expert {
+        (
+            repack_checked_2d(weights, &keys.ffn_gate_shexp, hidden_dim, ffn_dim)?,
+            repack_checked_2d(weights, &keys.ffn_up_shexp, hidden_dim, ffn_dim)?,
+            repack_checked_2d(weights, &keys.ffn_down_shexp, ffn_dim, hidden_dim)?,
+        )
+    } else {
+        (
+            Arc::clone(&router),
+            Arc::clone(&router),
+            Arc::clone(&router),
+        )
+    };
+    Ok((
+        shexp_gate,
+        shexp_up,
+        shexp_down,
+        Some(LayerMoeCache {
+            expert_count: exp_count,
+            expert_ffn_dim: exp_ffn_dim,
+            router,
+            has_shared_expert,
+        }),
+    ))
+}
+
+fn validate_3d_expert(
+    tensor: &TensorView<'_>,
+    expected_in: usize,
+) -> Result<(usize, usize), K3Error> {
+    let shape = tensor.shape();
+    if shape.len() != 3 || shape[0] != expected_in || shape[1] == 0 || shape[2] == 0 {
+        return Err(K3Error::TensorBoundsError {
+            tensor_name: tensor.name().to_owned(),
+            offset: tensor.offset(),
+            byte_len: tensor.byte_len(),
+            buffer_len: tensor.as_bytes().len(),
+            reason: format!(
+                "expected 3D expert tensor [{expected_in}, out, n_exps] for '{}', got {shape:?}",
+                tensor.name()
+            ),
+        });
+    }
+    if tensor.as_bytes().len() % shape[2] != 0 {
+        return Err(K3Error::TensorBoundsError {
+            tensor_name: tensor.name().to_owned(),
+            offset: tensor.offset(),
+            byte_len: tensor.byte_len(),
+            buffer_len: tensor.as_bytes().len(),
+            reason: format!(
+                "3D expert tensor '{}' byte length {} is not divisible by expert count {}",
+                tensor.name(),
+                tensor.as_bytes().len(),
+                shape[2]
+            ),
+        });
+    }
+    Ok((shape[1], shape[2]))
 }
 
 fn repack_checked_2d(
