@@ -1525,9 +1525,19 @@ enum CachedStorage {
 
 #[inline]
 const fn uses_streaming_quant(quant: QuantType) -> bool {
-    let is_iq = matches!(
+    matches!(
         quant,
-        QuantType::IQ2_XXS
+        QuantType::Q4_0
+            | QuantType::Q4_1
+            | QuantType::Q5_0
+            | QuantType::Q5_1
+            | QuantType::Q2_K
+            | QuantType::Q3_K
+            | QuantType::Q4_K_M
+            | QuantType::Q5_K
+            | QuantType::Q6_K
+            | QuantType::IQ4_NL
+            | QuantType::IQ2_XXS
             | QuantType::IQ2_XS
             | QuantType::IQ2_S
             | QuantType::IQ1_S
@@ -1535,15 +1545,7 @@ const fn uses_streaming_quant(quant: QuantType) -> bool {
             | QuantType::IQ3_XXS
             | QuantType::IQ3_S
             | QuantType::IQ4_XS
-    );
-    #[cfg(not(feature = "with-kernels"))]
-    if matches!(
-        quant,
-        QuantType::Q4_1 | QuantType::Q5_1 | QuantType::Q2_K | QuantType::Q3_K | QuantType::IQ4_NL
-    ) {
-        return true;
-    }
-    is_iq
+    )
 }
 
 /// Cached `128-byte`-aligned representation of a weight matrix (`[rows, cols]`).
