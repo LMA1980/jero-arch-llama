@@ -54,5 +54,5 @@ profiles:
     memlock_limit_kb: 29360128
     max_pids: 256
     max_memory_mb: 28672
-    cpu_affinity_mask: 0xFFFF
+    cpu_affinity_mask: 0x00FF
     require_set_ai_thread: false
