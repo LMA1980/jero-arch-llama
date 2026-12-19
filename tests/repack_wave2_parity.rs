@@ -211,9 +211,13 @@ fn test_wave2_all_nine_quants_repacked_gemv_gemm_and_unadmitted_rejection() {
         let raw = fill_quant_bytes(rows, cols, quant, seed + 1);
         let view = TensorView::from_bytes("w.weight", quant, &dims, 0, &raw).unwrap();
         let mat = CachedMatrix::repack(&view, rows, cols).expect("admitted quant must repack");
-        assert!(mat.uses_repacked_storage());
-
         let is_dense = matches!(quant, QuantType::F32 | QuantType::F16 | QuantType::BF16);
+        let expects_repacked = is_dense || quant == QuantType::Q8_0;
+        assert_eq!(
+            mat.uses_repacked_storage(),
+            expects_repacked,
+            "unexpected storage mode for {quant:?}"
+        );
         let tol = if is_dense { 1.0e-5 } else { 1.0e-2 };
         let mut gemm_out = vec![0.0_f32; m * rows];
         mat.gemm_rows(&mut gemm_out, &act, m, true).unwrap();
