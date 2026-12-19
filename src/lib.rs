@@ -1304,4 +1304,97 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn test_llama4_moe_q4k_prefill_m4_allocates_q8k_scratch() {
+        // Regression for #65: prefill with m >= 4 and cache.is_some() on Q4_K_M MoE experts
+        // must size direct_q8_scratch for BlockQ8K instead of leaving 0-block capacity.
+        let h = 256_usize;
+        let f = 256_usize;
+        let n_exps = 2_usize;
+        let vocab = 32_usize;
+        let mut raw = create_synthetic_gguf_v3_with_kvs(
+            "llama4",
+            h,
+            &[
+                ("llama4.block_count", GgufValue::Uint32(1)),
+                ("llama4.embedding_length", GgufValue::Uint32(256)),
+                ("llama4.feed_forward_length", GgufValue::Uint32(256)),
+                ("llama4.attention.head_count", GgufValue::Uint32(4)),
+                ("llama4.attention.head_count_kv", GgufValue::Uint32(4)),
+                ("llama4.attention.key_length", GgufValue::Uint32(64)),
+                ("llama4.expert_count", GgufValue::Uint32(2)),
+                ("llama4.expert_used_count", GgufValue::Uint32(1)),
+                ("llama4.expert_feed_forward_length", GgufValue::Uint32(256)),
+            ],
+            &[
+                ("token_embd.weight", QuantType::F32, &[h, vocab]),
+                ("output_norm.weight", QuantType::F32, &[h]),
+                ("output.weight", QuantType::F32, &[h, vocab]),
+                ("blk.0.attn_norm.weight", QuantType::F32, &[h]),
+                ("blk.0.attn_q.weight", QuantType::Q4_K_M, &[h, h]),
+                ("blk.0.attn_k.weight", QuantType::Q4_K_M, &[h, h]),
+                ("blk.0.attn_v.weight", QuantType::Q4_K_M, &[h, h]),
+                ("blk.0.attn_output.weight", QuantType::Q4_K_M, &[h, h]),
+                ("blk.0.ffn_norm.weight", QuantType::F32, &[h]),
+                ("blk.0.ffn_gate_inp.weight", QuantType::F32, &[h, n_exps]),
+                (
+                    "blk.0.ffn_gate_exps.weight",
+                    QuantType::Q4_K_M,
+                    &[h, f, n_exps],
+                ),
+                (
+                    "blk.0.ffn_up_exps.weight",
+                    QuantType::Q4_K_M,
+                    &[h, f, n_exps],
+                ),
+                (
+                    "blk.0.ffn_down_exps.weight",
+                    QuantType::Q4_K_M,
+                    &[f, h, n_exps],
+                ),
+                ("blk.0.ffn_gate_shexp.weight", QuantType::Q4_K_M, &[h, f]),
+                ("blk.0.ffn_up_shexp.weight", QuantType::Q4_K_M, &[h, f]),
+                ("blk.0.ffn_down_shexp.weight", QuantType::Q4_K_M, &[f, h]),
+            ],
+        );
+        let parsed_ro = GgufFile::parse(&raw).unwrap();
+        let descs = parsed_ro.metadata().tensors().to_vec();
+        for (ti, desc) in descs.iter().enumerate() {
+            if desc.quant() == QuantType::F32 {
+                let off = desc.absolute_offset();
+                for j in 0..desc.num_elements() {
+                    #[expect(clippy::cast_precision_loss, reason = "small bounded test values")]
+                    let val = if desc.name().ends_with("norm.weight") {
+                        1.0_f32
+                    } else {
+                        (((ti * 31 + j * 17) % 19) as f32 - 9.0) * 0.01
+                    };
+                    raw[off + j * 4..off + (j + 1) * 4].copy_from_slice(&val.to_le_bytes());
+                }
+            } else {
+                let off = desc.absolute_offset();
+                raw[off..off + desc.byte_len()].fill(0);
+            }
+        }
+        let gguf = GgufFile::parse(&raw).unwrap();
+        let recipe = LlamaRecipe::from_gguf(&gguf).unwrap();
+        let cache = ModelRepackCache::build("llama4", 1, h, f, h, h, vocab, &gguf).unwrap();
+
+        let mut logits_cached = vec![0.0_f32; vocab];
+        let mut kv_cached = vec![0.0_f32; 2 * 8 * h];
+        let mut ctx_cached =
+            ExecutionContext::new(&[1, 2, 3, 4], 8, &mut logits_cached, &mut kv_cached).unwrap();
+        recipe
+            .prefill_step_with_cache(&mut ctx_cached, &gguf, &cache)
+            .unwrap();
+        assert!(ctx_cached.logits().iter().all(|v| v.is_finite()));
+
+        let mut logits_direct = vec![0.0_f32; vocab];
+        let mut kv_direct = vec![0.0_f32; 2 * 8 * h];
+        let mut ctx_direct =
+            ExecutionContext::new(&[1, 2, 3, 4], 8, &mut logits_direct, &mut kv_direct).unwrap();
+        recipe.prefill_step(&mut ctx_direct, &gguf).unwrap();
+        assert!(ctx_direct.logits().iter().all(|v| v.is_finite()));
+    }
 }
