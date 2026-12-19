@@ -11,6 +11,7 @@ use std::cell::RefCell;
 use jero_core::{
     ArchRecipe, ExecutionContext, GgufArray, GgufFile, GgufValue, K3Error, KvCacheView, KvGeometry,
     ModelMetadata, ModelWeights, QuantType, ScratchScope, ScratchWorkspace, TensorDescriptor,
+    TensorView,
 };
 
 #[cfg(feature = "with-kernels")]
@@ -266,6 +267,12 @@ pub struct LlamaRecipe {
     pub rope_scaling: Option<RopeScalingConfig>,
     /// Optional layer-by-layer boolean mask for Llama-4 iRoPE (skips `RoPE` on designated layers).
     pub irope_no_pos_mask: Option<Vec<bool>>,
+    /// Number of routed `MoE` experts (`{arch}.expert_count`, `0` for dense models).
+    pub expert_count: usize,
+    /// Number of active routed `MoE` experts per token (`{arch}.expert_used_count`, `0` for dense models).
+    pub expert_used_count: usize,
+    /// Per-expert FFN intermediate dimension (`{arch}.expert_feed_forward_length`, `0` for dense models).
+    pub expert_ffn_dim: usize,
 }
 
 impl Default for LlamaRecipe {
@@ -306,6 +313,9 @@ impl LlamaRecipe {
             rotary_dim: None,
             rope_scaling: None,
             irope_no_pos_mask: None,
+            expert_count: 0,
+            expert_used_count: 0,
+            expert_ffn_dim: 0,
         }
     }
 
@@ -327,6 +337,9 @@ impl LlamaRecipe {
             rotary_dim: None,
             rope_scaling: None,
             irope_no_pos_mask: None,
+            expert_count: 0,
+            expert_used_count: 0,
+            expert_ffn_dim: 0,
         }
     }
 
@@ -348,6 +361,9 @@ impl LlamaRecipe {
             rotary_dim: None,
             rope_scaling: None,
             irope_no_pos_mask: None,
+            expert_count: 0,
+            expert_used_count: 0,
+            expert_ffn_dim: 0,
         }
     }
 
@@ -546,6 +562,29 @@ impl LlamaRecipe {
                 .map(|l| (l + 1) % step == 0)
                 .collect();
             recipe.irope_no_pos_mask = Some(mask);
+        }
+
+        let exp_cnt_key = format!("{arch}.expert_count");
+        if let Some(ec) = gguf
+            .metadata_value(&exp_cnt_key)
+            .and_then(GgufValue::as_usize)
+        {
+            recipe.expert_count = ec;
+        }
+        let exp_used_key = format!("{arch}.expert_used_count");
+        if let Some(eu) = gguf
+            .metadata_value(&exp_used_key)
+            .and_then(GgufValue::as_usize)
+        {
+            recipe.expert_used_count = eu;
+        }
+        let exp_ffn_key = format!("{arch}.expert_feed_forward_length");
+        if let Some(ef) = gguf
+            .metadata_value(&exp_ffn_key)
+            .and_then(GgufValue::as_usize)
+            && ef > 0
+        {
+            recipe.expert_ffn_dim = ef;
         }
 
         Ok(recipe)
@@ -1266,50 +1305,92 @@ impl LlamaRecipe {
 
             if let Some(lc) = layer_cache {
                 q8_scratch.invalidate();
-                let ffn_act_view = DecodeActQ8View::quantize_row_in_scope(norm, scope)?;
-                project_decode_step_matrix(
-                    gate,
-                    &keys.ffn_gate,
-                    &ffn_act_view,
-                    &mut q8_scratch,
-                    geom.ffn_dim,
-                    geom.hidden_dim,
-                    weights,
-                    Some(&*lc.wgate),
-                    synthetic_mode,
-                    1.0,
-                )?;
-                project_decode_step_matrix(
-                    up,
-                    &keys.ffn_up,
-                    &ffn_act_view,
-                    &mut q8_scratch,
-                    geom.ffn_dim,
-                    geom.hidden_dim,
-                    weights,
-                    Some(&*lc.wup),
-                    synthetic_mode,
-                    0.5,
-                )?;
-                swiglu_compat(ffn_act, gate, up)?;
+                if let Some(ref moe) = lc.moe {
+                    execute_moe_ffn_token(
+                        hidden,
+                        norm,
+                        gate,
+                        up,
+                        ffn_act,
+                        proj_hidden,
+                        keys,
+                        geom.hidden_dim,
+                        moe.expert_ffn_dim,
+                        moe.expert_count,
+                        self.expert_used_count.max(1).min(moe.expert_count),
+                        weights,
+                        Some(&*moe.router),
+                        moe.has_shared_expert
+                            .then_some((&*lc.wgate, &*lc.wup, &*lc.wdown)),
+                        &mut q8_scratch,
+                    )?;
+                } else {
+                    let ffn_act_view = DecodeActQ8View::quantize_row_in_scope(norm, scope)?;
+                    project_decode_step_matrix(
+                        gate,
+                        &keys.ffn_gate,
+                        &ffn_act_view,
+                        &mut q8_scratch,
+                        geom.ffn_dim,
+                        geom.hidden_dim,
+                        weights,
+                        Some(&*lc.wgate),
+                        synthetic_mode,
+                        1.0,
+                    )?;
+                    project_decode_step_matrix(
+                        up,
+                        &keys.ffn_up,
+                        &ffn_act_view,
+                        &mut q8_scratch,
+                        geom.ffn_dim,
+                        geom.hidden_dim,
+                        weights,
+                        Some(&*lc.wup),
+                        synthetic_mode,
+                        0.5,
+                    )?;
+                    swiglu_compat(ffn_act, gate, up)?;
 
-                q8_scratch.invalidate();
-                let down_act = DecodeActQ8View::quantize_row_in_scope(ffn_act, scope)?;
-                project_decode_step_matrix(
-                    proj_hidden,
-                    &keys.ffn_down,
-                    &down_act,
-                    &mut q8_scratch,
-                    geom.hidden_dim,
-                    geom.ffn_dim,
-                    weights,
-                    Some(&*lc.wdown),
-                    false,
-                    0.0,
-                )?;
-                for (h, &p) in hidden.iter_mut().zip(&*proj_hidden) {
-                    *h += p;
+                    q8_scratch.invalidate();
+                    let down_act = DecodeActQ8View::quantize_row_in_scope(ffn_act, scope)?;
+                    project_decode_step_matrix(
+                        proj_hidden,
+                        &keys.ffn_down,
+                        &down_act,
+                        &mut q8_scratch,
+                        geom.hidden_dim,
+                        geom.ffn_dim,
+                        weights,
+                        Some(&*lc.wdown),
+                        false,
+                        0.0,
+                    )?;
+                    for (h, &p) in hidden.iter_mut().zip(&*proj_hidden) {
+                        *h += p;
+                    }
                 }
+            } else if self.expert_count > 0 && weights.contains_tensor(&keys.ffn_gate_exps) {
+                let gate_exps = weights.tensor(&keys.ffn_gate_exps)?;
+                let (exp_ffn, exp_count) = resolve_3d_expert_dims(&gate_exps, geom.hidden_dim)?;
+                q8_scratch.invalidate();
+                execute_moe_ffn_token(
+                    hidden,
+                    norm,
+                    gate,
+                    up,
+                    ffn_act,
+                    proj_hidden,
+                    keys,
+                    geom.hidden_dim,
+                    exp_ffn,
+                    exp_count,
+                    self.expert_used_count.max(1).min(exp_count),
+                    weights,
+                    None,
+                    None,
+                    &mut q8_scratch,
+                )?;
             } else {
                 q8_scratch.invalidate();
                 project_decode_direct(
@@ -1504,6 +1585,15 @@ impl LlamaRecipe {
                     reason: format!("expected 2D tensor for blk.0.ffn_down.weight, got {shape:?}"),
                 });
             }
+        } else if weights.contains_tensor("blk.0.ffn_gate_exps.weight") {
+            let t = weights.tensor("blk.0.ffn_gate_exps.weight")?;
+            resolve_3d_expert_dims(&t, hidden_dim)?.0
+        } else if weights.contains_tensor("blk.0.ffn_up_exps.weight") {
+            let t = weights.tensor("blk.0.ffn_up_exps.weight")?;
+            resolve_3d_expert_dims(&t, hidden_dim)?.0
+        } else if weights.contains_tensor("blk.0.ffn_gate_shexp.weight") {
+            let t = weights.tensor("blk.0.ffn_gate_shexp.weight")?;
+            resolve_2d_dims(&t, hidden_dim)?.0
         } else {
             return Err(missing_tensor_err("blk.0.ffn_gate.weight"));
         };
@@ -2022,6 +2112,7 @@ impl LlamaRecipe {
                 m,
                 weights,
                 layer_cache,
+                self.expert_used_count,
                 &mut shared_hidden_act,
                 &mut shared_ffn_act,
                 #[cfg(feature = "with-kernels")]
@@ -2220,12 +2311,10 @@ impl ArchRecipe for LlamaRecipe {
                 &keys.attn_v,
                 &keys.attn_output,
                 &keys.ffn_norm,
-                &keys.ffn_gate,
-                &keys.ffn_up,
-                &keys.ffn_down,
             ] {
                 check_resident(required)?;
             }
+            validate_layer_ffn(keys, weights, &check_resident)?;
             for opt_bias in [
                 &keys.attn_q_bias,
                 &keys.attn_k_bias,
@@ -2256,6 +2345,37 @@ impl ArchRecipe for LlamaRecipe {
     ) -> Result<(), K3Error> {
         self.decode_step_inner(ctx, weights, None)
     }
+}
+
+fn validate_layer_ffn(
+    keys: &LayerTensorKeys,
+    weights: &dyn ModelWeights,
+    check_resident: &impl Fn(&str) -> Result<(), K3Error>,
+) -> Result<(), K3Error> {
+    if weights.contains_tensor(&keys.ffn_gate_exps) {
+        for required_moe in [
+            &keys.ffn_gate_inp,
+            &keys.ffn_gate_exps,
+            &keys.ffn_up_exps,
+            &keys.ffn_down_exps,
+        ] {
+            check_resident(required_moe)?;
+        }
+        for opt_shexp in [
+            &keys.ffn_gate_shexp,
+            &keys.ffn_up_shexp,
+            &keys.ffn_down_shexp,
+        ] {
+            if weights.contains_tensor(opt_shexp) {
+                check_resident(opt_shexp)?;
+            }
+        }
+    } else {
+        for required_dense in [&keys.ffn_gate, &keys.ffn_up, &keys.ffn_down] {
+            check_resident(required_dense)?;
+        }
+    }
+    Ok(())
 }
 
 fn validate_cache_geometry(
@@ -3001,11 +3121,68 @@ fn execute_layer_swiglu_ffn(
     m: usize,
     weights: &dyn ModelWeights,
     layer_cache: Option<&LayerRepackCache>,
+    expert_used_count: usize,
     shared_hidden_act: &mut QuantizedBatchAct,
     shared_ffn_act: &mut QuantizedBatchAct,
     #[cfg(feature = "with-kernels")] prequant: &mut PreQuantizedInput,
     direct_q8_scratch: &mut DecodeQ8Scratch<'_>,
 ) -> Result<(), K3Error> {
+    if let Some(moe) = layer_cache.and_then(|lc| lc.moe.as_ref()) {
+        let lc = layer_cache.expect("checked Some");
+        let h_dim = geom.hidden_dim;
+        let f_dim = geom.ffn_dim;
+        let mut norm_tok = vec![0.0_f32; h_dim];
+        for tok in 0..m {
+            norm_tok.copy_from_slice(&norm_batch[tok * h_dim..(tok + 1) * h_dim]);
+            execute_moe_ffn_token(
+                &mut hidden_batch[tok * h_dim..(tok + 1) * h_dim],
+                &mut norm_tok,
+                &mut gate_batch[tok * f_dim..(tok + 1) * f_dim],
+                &mut up_batch[tok * f_dim..(tok + 1) * f_dim],
+                &mut ffn_act_batch[tok * f_dim..(tok + 1) * f_dim],
+                &mut proj_hidden_batch[tok * h_dim..(tok + 1) * h_dim],
+                keys,
+                h_dim,
+                moe.expert_ffn_dim,
+                moe.expert_count,
+                expert_used_count.max(1).min(moe.expert_count),
+                weights,
+                Some(&*moe.router),
+                moe.has_shared_expert
+                    .then_some((&*lc.wgate, &*lc.wup, &*lc.wdown)),
+                direct_q8_scratch,
+            )?;
+        }
+        return Ok(());
+    }
+    if layer_cache.is_none() && weights.contains_tensor(&keys.ffn_gate_exps) {
+        let gate_exps = weights.tensor(&keys.ffn_gate_exps)?;
+        let (exp_ffn, exp_count) = resolve_3d_expert_dims(&gate_exps, geom.hidden_dim)?;
+        let h_dim = geom.hidden_dim;
+        let f_dim = geom.ffn_dim;
+        let mut norm_tok = vec![0.0_f32; h_dim];
+        for tok in 0..m {
+            norm_tok.copy_from_slice(&norm_batch[tok * h_dim..(tok + 1) * h_dim]);
+            execute_moe_ffn_token(
+                &mut hidden_batch[tok * h_dim..(tok + 1) * h_dim],
+                &mut norm_tok,
+                &mut gate_batch[tok * f_dim..(tok + 1) * f_dim],
+                &mut up_batch[tok * f_dim..(tok + 1) * f_dim],
+                &mut ffn_act_batch[tok * f_dim..(tok + 1) * f_dim],
+                &mut proj_hidden_batch[tok * h_dim..(tok + 1) * h_dim],
+                keys,
+                h_dim,
+                exp_ffn,
+                exp_count,
+                expert_used_count.max(1).min(exp_count),
+                weights,
+                None,
+                None,
+                direct_q8_scratch,
+            )?;
+        }
+        return Ok(());
+    }
     let Some(lc) = layer_cache else {
         return execute_layer_swiglu_direct(
             keys,
@@ -3119,6 +3296,275 @@ fn execute_layer_swiglu_ffn(
         }
     }
 
+    Ok(())
+}
+
+fn resolve_3d_expert_dims(
+    tensor: &TensorView<'_>,
+    expected_in: usize,
+) -> Result<(usize, usize), K3Error> {
+    let shape = tensor.shape();
+    if shape.len() != 3 || shape[0] != expected_in || shape[1] == 0 || shape[2] == 0 {
+        return Err(K3Error::TensorBoundsError {
+            tensor_name: tensor.name().to_owned(),
+            offset: tensor.offset(),
+            byte_len: tensor.byte_len(),
+            buffer_len: tensor.as_bytes().len(),
+            reason: format!(
+                "expected 3D expert tensor [{expected_in}, out, n_exps] for '{}', got {shape:?}",
+                tensor.name()
+            ),
+        });
+    }
+    Ok((shape[1], shape[2]))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "zero-copy sliced 2D projection from a 3D stacked MoE expert tensor"
+)]
+fn project_expert_slice(
+    out: &mut [f32],
+    tensor: &TensorView<'_>,
+    expert_idx: usize,
+    expert_count: usize,
+    expected_in: usize,
+    expected_out: usize,
+    x_f32: &[f32],
+    q8_scratch: &mut DecodeQ8Scratch<'_>,
+) -> Result<(), K3Error> {
+    let raw = tensor.as_bytes();
+    if expert_count == 0 || expert_idx >= expert_count || raw.len() % expert_count != 0 {
+        return Err(K3Error::TensorBoundsError {
+            tensor_name: tensor.name().to_owned(),
+            offset: tensor.offset(),
+            byte_len: tensor.byte_len(),
+            buffer_len: raw.len(),
+            reason: format!(
+                "invalid expert slice {expert_idx}/{expert_count} for '{}' (bytes={})",
+                tensor.name(),
+                raw.len()
+            ),
+        });
+    }
+    let expert_bytes = raw.len() / expert_count;
+    let start = expert_idx * expert_bytes;
+    let slice = &raw[start..start + expert_bytes];
+    let dims = [expected_in, expected_out];
+    let view = TensorView::from_bytes(tensor.name(), tensor.quant(), &dims, 0, slice)?;
+    gemv_decode_projection(out, &view, x_f32, q8_scratch)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "executes Llama4TextMoe sigmoid-gated top-k routed experts plus optional shared expert"
+)]
+fn execute_moe_ffn_token(
+    hidden: &mut [f32],
+    norm: &mut [f32],
+    gate: &mut [f32],
+    up: &mut [f32],
+    ffn_act: &mut [f32],
+    proj_hidden: &mut [f32],
+    keys: &LayerTensorKeys,
+    hidden_dim: usize,
+    exp_ffn_dim: usize,
+    expert_count: usize,
+    top_k: usize,
+    weights: &dyn ModelWeights,
+    cached_router: Option<&CachedMatrix>,
+    cached_shexp: Option<(&CachedMatrix, &CachedMatrix, &CachedMatrix)>,
+    q8_scratch: &mut DecodeQ8Scratch<'_>,
+) -> Result<(), K3Error> {
+    // 1. Router logits: W_gate_inp @ norm
+    let mut stack_logits = [0.0_f32; 64];
+    let mut heap_logits = Vec::new();
+    let router_logits: &mut [f32] = if expert_count <= stack_logits.len() {
+        &mut stack_logits[..expert_count]
+    } else {
+        heap_logits.resize(expert_count, 0.0_f32);
+        heap_logits.as_mut_slice()
+    };
+    q8_scratch.invalidate();
+    if let Some(router) = cached_router {
+        router.gemv_rows(router_logits, norm, true)?;
+    } else {
+        let router_t = weights.tensor(&keys.ffn_gate_inp)?;
+        gemv_decode_projection(router_logits, &router_t, norm, q8_scratch)?;
+    }
+    if router_logits.iter().any(|v| !v.is_finite()) {
+        return Err(K3Error::TensorBoundsError {
+            tensor_name: keys.ffn_gate_inp.clone(),
+            offset: 0,
+            byte_len: router_logits.len(),
+            buffer_len: expert_count,
+            reason: "non-finite MoE router logits".to_owned(),
+        });
+    }
+
+    // 2. Top-k expert selection with Llama 4 sigmoid gating.
+    let mut stack_top = [(0_usize, 0.0_f32); 16];
+    let mut heap_top = Vec::new();
+    let selected: &mut [(usize, f32)] = if top_k <= stack_top.len() {
+        &mut stack_top[..top_k]
+    } else {
+        heap_top.resize(top_k, (0_usize, 0.0_f32));
+        heap_top.as_mut_slice()
+    };
+    let mut chosen_mask = 0_u64;
+    let mut chosen_heap = Vec::new();
+    if expert_count > 64 {
+        chosen_heap.resize(expert_count, false);
+    }
+    for slot in selected.iter_mut() {
+        let mut best_idx = 0_usize;
+        let mut best_val = f32::NEG_INFINITY;
+        for (idx, &logit) in router_logits.iter().enumerate() {
+            let taken = if expert_count <= 64 {
+                (chosen_mask & (1_u64 << idx)) != 0
+            } else {
+                chosen_heap[idx]
+            };
+            if !taken && logit > best_val {
+                best_val = logit;
+                best_idx = idx;
+            }
+        }
+        if expert_count <= 64 {
+            chosen_mask |= 1_u64 << best_idx;
+        } else {
+            chosen_heap[best_idx] = true;
+        }
+        let score = 1.0_f32 / (1.0_f32 + (-best_val).exp());
+        *slot = (best_idx, score);
+    }
+
+    // 3. Shared expert (uses unmodified `norm`) added to residual.
+    if let Some((sg, su, sd)) = cached_shexp {
+        let sg_rows = sg.rows();
+        q8_scratch.invalidate();
+        sg.gemv_rows(&mut gate[..sg_rows], norm, true)?;
+        su.gemv_rows(&mut up[..sg_rows], norm, true)?;
+        swiglu_compat(&mut ffn_act[..sg_rows], &gate[..sg_rows], &up[..sg_rows])?;
+        q8_scratch.invalidate();
+        sd.gemv_rows(proj_hidden, &ffn_act[..sg_rows], true)?;
+        for (h, &p) in hidden.iter_mut().zip(&*proj_hidden) {
+            *h += p;
+        }
+    } else if weights.contains_tensor(&keys.ffn_gate_shexp) {
+        let shexp_gate = weights.tensor(&keys.ffn_gate_shexp)?;
+        let (sg_rows, _) = resolve_2d_dims(&shexp_gate, hidden_dim)?;
+        let shexp_up = weights.tensor(&keys.ffn_up_shexp)?;
+        let shexp_down = weights.tensor(&keys.ffn_down_shexp)?;
+        q8_scratch.invalidate();
+        gemv_decode_projection(&mut gate[..sg_rows], &shexp_gate, norm, q8_scratch)?;
+        gemv_decode_projection(&mut up[..sg_rows], &shexp_up, norm, q8_scratch)?;
+        swiglu_compat(&mut ffn_act[..sg_rows], &gate[..sg_rows], &up[..sg_rows])?;
+        q8_scratch.invalidate();
+        gemv_decode_projection(proj_hidden, &shexp_down, &ffn_act[..sg_rows], q8_scratch)?;
+        for (h, &p) in hidden.iter_mut().zip(&*proj_hidden) {
+            *h += p;
+        }
+    }
+
+    // 4. Routed experts with Llama 4 pre-scaling (`routed_in = norm * sigmoid(logit)`).
+    let gate_exps = weights.tensor(&keys.ffn_gate_exps)?;
+    let up_exps = weights.tensor(&keys.ffn_up_exps)?;
+    let down_exps = weights.tensor(&keys.ffn_down_exps)?;
+    if selected.len() == 1 {
+        let (exp_idx, score) = selected[0];
+        for n in norm.iter_mut() {
+            *n *= score;
+        }
+        q8_scratch.invalidate();
+        project_expert_slice(
+            &mut gate[..exp_ffn_dim],
+            &gate_exps,
+            exp_idx,
+            expert_count,
+            hidden_dim,
+            exp_ffn_dim,
+            norm,
+            q8_scratch,
+        )?;
+        project_expert_slice(
+            &mut up[..exp_ffn_dim],
+            &up_exps,
+            exp_idx,
+            expert_count,
+            hidden_dim,
+            exp_ffn_dim,
+            norm,
+            q8_scratch,
+        )?;
+        swiglu_compat(
+            &mut ffn_act[..exp_ffn_dim],
+            &gate[..exp_ffn_dim],
+            &up[..exp_ffn_dim],
+        )?;
+        q8_scratch.invalidate();
+        project_expert_slice(
+            proj_hidden,
+            &down_exps,
+            exp_idx,
+            expert_count,
+            exp_ffn_dim,
+            hidden_dim,
+            &ffn_act[..exp_ffn_dim],
+            q8_scratch,
+        )?;
+        for (h, &p) in hidden.iter_mut().zip(&*proj_hidden) {
+            *h += p;
+        }
+    } else {
+        let mut routed_in = vec![0.0_f32; hidden_dim];
+        for &(exp_idx, score) in selected.iter() {
+            for (dst, &src) in routed_in.iter_mut().zip(norm.iter()) {
+                *dst = src * score;
+            }
+            q8_scratch.invalidate();
+            project_expert_slice(
+                &mut gate[..exp_ffn_dim],
+                &gate_exps,
+                exp_idx,
+                expert_count,
+                hidden_dim,
+                exp_ffn_dim,
+                &routed_in,
+                q8_scratch,
+            )?;
+            project_expert_slice(
+                &mut up[..exp_ffn_dim],
+                &up_exps,
+                exp_idx,
+                expert_count,
+                hidden_dim,
+                exp_ffn_dim,
+                &routed_in,
+                q8_scratch,
+            )?;
+            swiglu_compat(
+                &mut ffn_act[..exp_ffn_dim],
+                &gate[..exp_ffn_dim],
+                &up[..exp_ffn_dim],
+            )?;
+            q8_scratch.invalidate();
+            project_expert_slice(
+                proj_hidden,
+                &down_exps,
+                exp_idx,
+                expert_count,
+                exp_ffn_dim,
+                hidden_dim,
+                &ffn_act[..exp_ffn_dim],
+                q8_scratch,
+            )?;
+            for (h, &p) in hidden.iter_mut().zip(&*proj_hidden) {
+                *h += p;
+            }
+        }
+    }
     Ok(())
 }
 
