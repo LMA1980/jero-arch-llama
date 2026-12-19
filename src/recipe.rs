@@ -1027,7 +1027,11 @@ impl LlamaRecipe {
             compute_rope_cos_sin_compat(pos, geom.rotary_dim, inv_freq, rope_cos, rope_sin)?;
         }
 
-        let max_q8_cols = geom.hidden_dim.max(geom.total_q).max(geom.ffn_dim);
+        let max_q8_cols = geom
+            .hidden_dim
+            .max(geom.total_q)
+            .max(geom.ffn_dim)
+            .max(self.expert_ffn_dim);
         let small_blocks = max_q8_cols / 32;
         let super_blocks = max_q8_cols / 256;
         let small_raw = scope.alloc_u8(small_blocks.saturating_mul(size_of::<BlockQ8_0>()))?;
@@ -1910,13 +1914,24 @@ impl LlamaRecipe {
         let mut shared_ffn_act = QuantizedBatchAct::new();
         #[cfg(feature = "with-kernels")]
         let mut shared_prequant = PreQuantizedInput::new();
-        let (mut small_q8_buf, mut super_q8k_buf) = if m < 4 && cache.is_none() {
-            let small_cols = [geom.hidden_dim, geom.total_q, geom.ffn_dim]
+        let cached_exp_ffn = cache
+            .and_then(|c| {
+                (0..geom.num_layers)
+                    .filter_map(|l| c.layer(l)?.moe.as_ref().map(|m| m.expert_ffn_dim))
+                    .max()
+            })
+            .unwrap_or(0);
+        let has_moe = self.expert_count > 0
+            || cached_exp_ffn > 0
+            || (cache.is_none() && weights.contains_tensor("blk.0.ffn_gate_exps.weight"));
+        let (mut small_q8_buf, mut super_q8k_buf) = if (m < 4 && cache.is_none()) || has_moe {
+            let max_exp_ffn = self.expert_ffn_dim.max(cached_exp_ffn);
+            let small_cols = [geom.hidden_dim, geom.total_q, geom.ffn_dim, max_exp_ffn]
                 .into_iter()
                 .filter(|&c| c % 32 == 0)
                 .max()
                 .unwrap_or(0);
-            let super_cols = [geom.hidden_dim, geom.total_q, geom.ffn_dim]
+            let super_cols = [geom.hidden_dim, geom.total_q, geom.ffn_dim, max_exp_ffn]
                 .into_iter()
                 .filter(|&c| c % 256 == 0)
                 .max()
