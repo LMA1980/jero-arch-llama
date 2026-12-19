@@ -9,7 +9,7 @@ use jero_core::{K3Error, QuantType, TensorView};
 #[cfg(feature = "with-kernels")]
 use jero_kernels_rvv::{
     bf16_to_f32_finite, dequantize_q4_k_m_block, dequantize_q5_k_block, dequantize_q6_k_block,
-    dequantize_q8_0_block, f16_to_f32_finite,
+    dequantize_q8_0_block, dequantize_row_bytes, f16_to_f32_finite,
 };
 
 #[cfg(not(feature = "with-kernels"))]
@@ -106,6 +106,10 @@ fn block_dequant_dot<const N: usize, const B: usize>(
 
 /// Computes the exact dequantized `f32` dot product of row `row` (`cols` elements) with `hidden`.
 #[must_use]
+#[expect(
+    clippy::too_many_lines,
+    reason = "dequantized scalar row dot dispatch across all quantized formats"
+)]
 pub fn compute_row_dot(
     row: usize,
     cols: usize,
@@ -165,10 +169,52 @@ pub fn compute_row_dot(
         }
         QuantType::Q4_1
         | QuantType::Q5_1
-        | QuantType::Q8_1
         | QuantType::Q2_K
         | QuantType::Q3_K
         | QuantType::IQ4_NL
+        | QuantType::IQ2_XXS
+        | QuantType::IQ2_XS
+        | QuantType::IQ2_S
+        | QuantType::IQ1_S
+        | QuantType::IQ1_M
+        | QuantType::IQ3_XXS
+        | QuantType::IQ3_S
+        | QuantType::IQ4_XS => {
+            #[cfg(feature = "with-kernels")]
+            {
+                let blk_elems = quant.block_elements();
+                let blk_bytes = quant.block_bytes();
+                let blocks_per_row = cols / blk_elems;
+                let row_offset = row * blocks_per_row * blk_bytes;
+                let mut sum = 0.0_f32;
+                let mut dequant_buf = [0.0_f32; 256];
+                for b in 0..blocks_per_row {
+                    let blk_off = row_offset + b * blk_bytes;
+                    if let Some(slice) = raw_bytes.get(blk_off..blk_off + blk_bytes)
+                        && dequantize_row_bytes(
+                            quant,
+                            slice,
+                            blk_elems,
+                            &mut dequant_buf[..blk_elems],
+                        )
+                        .is_ok()
+                    {
+                        let h_start = b * blk_elems;
+                        let h_chunk = &hidden[h_start..(h_start + blk_elems).min(hidden.len())];
+                        for (k, &h) in h_chunk.iter().enumerate() {
+                            sum += dequant_buf[k] * h;
+                        }
+                    }
+                }
+                sum
+            }
+            #[cfg(not(feature = "with-kernels"))]
+            {
+                let _ = (row, cols, raw_bytes, hidden);
+                0.0
+            }
+        }
+        QuantType::Q8_1
         | QuantType::TQ1_0
         | QuantType::TQ2_0
         | QuantType::I2_S

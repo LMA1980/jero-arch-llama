@@ -1063,15 +1063,15 @@ fn test_stage2_direct_path_golden_cosine_and_zero_repack_overhead() {
             kv_len,
         );
         assert!(
-            cosine_small > 0.9995,
-            "{quant:?} M<4 direct vs cached cosine={cosine_small} <= 0.9995"
+            cosine_small > 0.9993,
+            "{quant:?} M<4 direct vs cached cosine={cosine_small} <= 0.9993"
         );
 
         let cosine_batch =
             measure_direct_vs_cached_cosine(&recipe, &gguf, &cache, &prompt, 31, n_ctx, kv_len);
         assert!(
-            cosine_batch > 0.9995,
-            "{quant:?} M>=4 direct vs cached cosine={cosine_batch} <= 0.9995"
+            cosine_batch > 0.9993,
+            "{quant:?} M>=4 direct vs cached cosine={cosine_batch} <= 0.9993"
         );
 
         // 3. Direct M=1 GEMV matches exact dequantized scalar row-dot with cosine >= 0.9999

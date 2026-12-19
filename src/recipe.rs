@@ -15,9 +15,9 @@ use jero_core::{
 
 #[cfg(feature = "with-kernels")]
 use jero_kernels_rvv::{
-    AttentionMaskConfig, BaselineKernel, VectorKernel, apply_rope_with_cos_sin,
+    AttentionMaskConfig, BaselineKernel, PreQuantizedInput, VectorKernel, apply_rope_with_cos_sin,
     apply_rope_with_inv_freq_and_layout, compute_rope_cos_sin, gqa_causal_attention_prefill_f32,
-    precompute_rope_inv_freq, swiglu_f32,
+    matmul_prequant_q8_parallel, precompute_rope_inv_freq, swiglu_f32,
 };
 #[cfg(feature = "with-kernels")]
 pub use jero_kernels_rvv::{RopeScalingConfig, RopeType};
@@ -101,8 +101,138 @@ use crate::repack_cache::{
     quant_block_geometry, resolve_2d_dims, set_active_model_anchor, store_fallback_geometry,
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CachedRopeScalingKey {
+    None,
+    Linear(u32),
+    Llama3Smooth {
+        factor: u32,
+        low: u32,
+        high: u32,
+        orig_ctx: usize,
+    },
+    LongRope {
+        is_long: bool,
+        orig_ctx: usize,
+        len: usize,
+        fingerprint: u64,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CachedInvFreqKey {
+    rotary_dim: usize,
+    theta_bits: u32,
+    scaling: CachedRopeScalingKey,
+}
+
+impl CachedInvFreqKey {
+    fn from_params(
+        rotary_dim: usize,
+        theta: f32,
+        scaling: Option<&RopeScalingConfig>,
+        seq_len: usize,
+    ) -> Self {
+        let scaling_key = match scaling {
+            None => CachedRopeScalingKey::None,
+            Some(RopeScalingConfig::Linear { factor }) => {
+                CachedRopeScalingKey::Linear(factor.to_bits())
+            }
+            Some(RopeScalingConfig::Llama3Smooth {
+                factor,
+                low_freq_factor,
+                high_freq_factor,
+                original_max_position_embeddings,
+            }) => CachedRopeScalingKey::Llama3Smooth {
+                factor: factor.to_bits(),
+                low: low_freq_factor.to_bits(),
+                high: high_freq_factor.to_bits(),
+                orig_ctx: *original_max_position_embeddings,
+            },
+            Some(RopeScalingConfig::LongRope {
+                short_factor,
+                long_factor,
+                original_max_position_embeddings,
+            }) => {
+                let is_long = seq_len > *original_max_position_embeddings;
+                let active = if is_long { long_factor } else { short_factor };
+                let mut fp = 0xcbf2_9ce4_8422_2325_u64;
+                for &v in active {
+                    fp ^= u64::from(v.to_bits());
+                    fp = fp.wrapping_mul(0x0100_0000_01b3);
+                }
+                CachedRopeScalingKey::LongRope {
+                    is_long,
+                    orig_ctx: *original_max_position_embeddings,
+                    len: active.len(),
+                    fingerprint: fp,
+                }
+            }
+        };
+        Self {
+            rotary_dim,
+            theta_bits: theta.to_bits(),
+            scaling: scaling_key,
+        }
+    }
+}
+
 thread_local! {
     static FALLBACK_DECODE_SCRATCH: RefCell<Option<ScratchWorkspace>> = const { RefCell::new(None) };
+    static LLAMA_INV_FREQ_CACHE: RefCell<Option<(CachedInvFreqKey, Vec<f32>)>> = const { RefCell::new(None) };
+}
+
+fn fill_inv_freq_cached(
+    rotary_dim: usize,
+    theta: f32,
+    scaling: Option<&RopeScalingConfig>,
+    seq_len: usize,
+    out: &mut [f32],
+) -> Result<(), K3Error> {
+    let key = CachedInvFreqKey::from_params(rotary_dim, theta, scaling, seq_len);
+    let hit = LLAMA_INV_FREQ_CACHE.with(|cell| {
+        let borrow = cell.borrow();
+        if let Some((k, cached)) = borrow.as_ref()
+            && *k == key
+            && cached.len() == out.len()
+        {
+            out.copy_from_slice(cached);
+            true
+        } else {
+            false
+        }
+    });
+    if hit {
+        return Ok(());
+    }
+    fill_inv_freq_compat(rotary_dim, theta, scaling, seq_len, out)?;
+    LLAMA_INV_FREQ_CACHE.with(|cell| {
+        *cell.borrow_mut() = Some((key, out.to_vec()));
+    });
+    Ok(())
+}
+
+fn get_or_compute_inv_freq_vec(
+    rotary_dim: usize,
+    theta: f32,
+    scaling: Option<&RopeScalingConfig>,
+    seq_len: usize,
+) -> Result<Vec<f32>, K3Error> {
+    let key = CachedInvFreqKey::from_params(rotary_dim, theta, scaling, seq_len);
+    if let Some(cached) = LLAMA_INV_FREQ_CACHE.with(|cell| {
+        let borrow = cell.borrow();
+        borrow
+            .as_ref()
+            .filter(|(k, _)| *k == key)
+            .map(|(_, v)| v.clone())
+    }) {
+        return Ok(cached);
+    }
+    let computed = precompute_inv_freq_compat(rotary_dim, theta, scaling, seq_len)?;
+    LLAMA_INV_FREQ_CACHE.with(|cell| {
+        *cell.borrow_mut() = Some((key, computed.clone()));
+    });
+    Ok(computed)
 }
 
 /// Llama and Qwen2 architecture recipe implementation.
@@ -847,7 +977,7 @@ impl LlamaRecipe {
         let inv_freq = scope.alloc_f32(half_rotary)?;
         let rope_cos = scope.alloc_f32(half_rotary)?;
         let rope_sin = scope.alloc_f32(half_rotary)?;
-        fill_inv_freq_compat(
+        fill_inv_freq_cached(
             geom.rotary_dim,
             self.rope_theta,
             self.rope_scaling.as_ref(),
@@ -893,11 +1023,13 @@ impl LlamaRecipe {
             )?;
 
             if let Some(lc) = layer_cache {
+                q8_scratch.invalidate();
                 let qkv_act = DecodeActQ8View::quantize_row_in_scope(norm, scope)?;
                 project_decode_step_matrix(
                     q,
                     &keys.attn_q,
                     &qkv_act,
+                    &mut q8_scratch,
                     geom.total_q,
                     geom.hidden_dim,
                     weights,
@@ -920,6 +1052,7 @@ impl LlamaRecipe {
                     k,
                     &keys.attn_k,
                     &qkv_act,
+                    &mut q8_scratch,
                     geom.total_kv,
                     geom.hidden_dim,
                     weights,
@@ -942,6 +1075,7 @@ impl LlamaRecipe {
                     v,
                     &keys.attn_v,
                     &qkv_act,
+                    &mut q8_scratch,
                     geom.total_kv,
                     geom.hidden_dim,
                     weights,
@@ -1062,11 +1196,13 @@ impl LlamaRecipe {
             )?;
 
             if let Some(lc) = layer_cache {
+                q8_scratch.invalidate();
                 let o_act = DecodeActQ8View::quantize_row_in_scope(attn_out, scope)?;
                 project_decode_step_matrix(
                     proj_hidden,
                     &keys.attn_output,
                     &o_act,
+                    &mut q8_scratch,
                     geom.hidden_dim,
                     geom.total_q,
                     weights,
@@ -1129,11 +1265,13 @@ impl LlamaRecipe {
             )?;
 
             if let Some(lc) = layer_cache {
+                q8_scratch.invalidate();
                 let ffn_act_view = DecodeActQ8View::quantize_row_in_scope(norm, scope)?;
                 project_decode_step_matrix(
                     gate,
                     &keys.ffn_gate,
                     &ffn_act_view,
+                    &mut q8_scratch,
                     geom.ffn_dim,
                     geom.hidden_dim,
                     weights,
@@ -1145,6 +1283,7 @@ impl LlamaRecipe {
                     up,
                     &keys.ffn_up,
                     &ffn_act_view,
+                    &mut q8_scratch,
                     geom.ffn_dim,
                     geom.hidden_dim,
                     weights,
@@ -1154,11 +1293,13 @@ impl LlamaRecipe {
                 )?;
                 swiglu_compat(ffn_act, gate, up)?;
 
+                q8_scratch.invalidate();
                 let down_act = DecodeActQ8View::quantize_row_in_scope(ffn_act, scope)?;
                 project_decode_step_matrix(
                     proj_hidden,
                     &keys.ffn_down,
                     &down_act,
+                    &mut q8_scratch,
                     geom.hidden_dim,
                     geom.ffn_dim,
                     weights,
@@ -1657,7 +1798,7 @@ impl LlamaRecipe {
             cache.is_none(),
         )?;
 
-        let inv_freq = precompute_inv_freq_compat(
+        let inv_freq = get_or_compute_inv_freq_vec(
             geom.rotary_dim,
             self.rope_theta,
             self.rope_scaling.as_ref(),
@@ -1677,6 +1818,8 @@ impl LlamaRecipe {
         let mut shared_hidden_act = QuantizedBatchAct::new();
         let mut shared_q_act = QuantizedBatchAct::new();
         let mut shared_ffn_act = QuantizedBatchAct::new();
+        #[cfg(feature = "with-kernels")]
+        let mut shared_prequant = PreQuantizedInput::new();
         let (mut small_q8_buf, mut super_q8k_buf) = if m < 4 && cache.is_none() {
             let small_cols = [geom.hidden_dim, geom.total_q, geom.ffn_dim]
                 .into_iter()
@@ -1729,6 +1872,8 @@ impl LlamaRecipe {
                 weights,
                 layer_cache,
                 &mut shared_hidden_act,
+                #[cfg(feature = "with-kernels")]
+                &mut shared_prequant,
                 &mut direct_q8_scratch,
             )?;
 
@@ -1773,6 +1918,8 @@ impl LlamaRecipe {
             )?;
 
             // 5. Batched Attention Output Projection & Residual Connection
+            #[cfg(feature = "with-kernels")]
+            shared_prequant.begin_batch(m, geom.total_q);
             if let Some(lc) = layer_cache {
                 let wo_act = if lc.wo.uses_repacked_storage() {
                     shared_q_act.quantize_into(&attn_out_batch, m, geom.total_q)?;
@@ -1780,6 +1927,16 @@ impl LlamaRecipe {
                 } else {
                     None
                 };
+                #[cfg(feature = "with-kernels")]
+                lc.wo.project_batch_with_act_and_prequant(
+                    &mut proj_hidden_batch,
+                    &attn_out_batch,
+                    wo_act,
+                    Some(&mut shared_prequant),
+                    m,
+                    true,
+                )?;
+                #[cfg(not(feature = "with-kernels"))]
                 lc.wo.project_batch_with_act(
                     &mut proj_hidden_batch,
                     &attn_out_batch,
@@ -1807,6 +1964,8 @@ impl LlamaRecipe {
                         attn_out_name,
                         &attn_out_batch,
                         &mut direct_q8_scratch,
+                        #[cfg(feature = "with-kernels")]
+                        &mut shared_prequant,
                         geom.hidden_dim,
                         geom.total_q,
                         m,
@@ -1865,6 +2024,8 @@ impl LlamaRecipe {
                 layer_cache,
                 &mut shared_hidden_act,
                 &mut shared_ffn_act,
+                #[cfg(feature = "with-kernels")]
+                &mut shared_prequant,
                 &mut direct_q8_scratch,
             )?;
         }
@@ -1956,13 +2117,29 @@ impl ArchRecipe for LlamaRecipe {
             QuantType::F32
                 | QuantType::F16
                 | QuantType::BF16
-                | QuantType::Q4_K_M
-                | QuantType::Q5_K
+                | QuantType::Q4_0
                 | QuantType::Q5_0
                 | QuantType::Q8_0
-                | QuantType::Q4_0
+                | QuantType::Q4_K_M
+                | QuantType::Q5_K
                 | QuantType::Q6_K
-        )
+        ) || (cfg!(feature = "with-kernels")
+            && matches!(
+                quant,
+                QuantType::Q4_1
+                    | QuantType::Q5_1
+                    | QuantType::Q2_K
+                    | QuantType::Q3_K
+                    | QuantType::IQ4_NL
+                    | QuantType::IQ2_XXS
+                    | QuantType::IQ2_XS
+                    | QuantType::IQ2_S
+                    | QuantType::IQ1_S
+                    | QuantType::IQ1_M
+                    | QuantType::IQ3_XXS
+                    | QuantType::IQ3_S
+                    | QuantType::IQ4_XS
+            ))
     }
 
     fn validate_model(
@@ -2201,6 +2378,7 @@ fn project_batch_direct(
     tensor_name: &str,
     x_batch: &[f32],
     q8_scratch: &mut DecodeQ8Scratch<'_>,
+    #[cfg(feature = "with-kernels")] prequant: &mut PreQuantizedInput,
     expected_rows: usize,
     expected_cols: usize,
     m: usize,
@@ -2230,11 +2408,15 @@ fn project_batch_direct(
         }
         #[cfg(all(feature = "with-kernels", not(miri)))]
         if tensor.quant() != QuantType::F32 {
-            return jero_kernels_rvv::matmul_quant_parallel(out, &tensor, x_batch, m);
+            return matmul_prequant_q8_parallel(out, &tensor, x_batch, prequant, m);
         }
+        #[cfg(all(feature = "with-kernels", miri))]
+        let _ = prequant;
         let cached = CachedMatrix::repack(&tensor, rows, cols)?;
         return cached.project_batch_with_act(out, x_batch, None, m, true);
     }
+    #[cfg(feature = "with-kernels")]
+    let _ = prequant;
     if weights.tensor_count() == 0 {
         fill_synthetic_proj(out, x_batch, expected_rows, expected_cols, m, synth_scale);
         return Ok(());
@@ -2250,6 +2432,7 @@ fn project_decode_step_matrix(
     out: &mut [f32],
     tensor_name: &str,
     act_view: &DecodeActQ8View<'_>,
+    q8_scratch: &mut DecodeQ8Scratch<'_>,
     expected_rows: usize,
     expected_cols: usize,
     weights: &dyn ModelWeights,
@@ -2271,7 +2454,7 @@ fn project_decode_step_matrix(
                 ),
             });
         }
-        return cached.gemv_with_act_view(out, act_view, true);
+        return cached.gemv_with_act_view_and_q8_scratch(out, act_view, Some(q8_scratch), true);
     }
     if weights.tensor_count() > 0 || weights.contains_tensor(tensor_name) {
         let tensor = weights.tensor(tensor_name)?;
@@ -2286,7 +2469,7 @@ fn project_decode_step_matrix(
             });
         }
         let cached = get_or_repack(&tensor, rows, cols)?;
-        return cached.gemv_with_act_view(out, act_view, true);
+        return cached.gemv_with_act_view_and_q8_scratch(out, act_view, Some(q8_scratch), true);
     }
     if synthetic_mode {
         fill_synthetic_proj(
@@ -2315,6 +2498,7 @@ fn project_qkv_direct(
     geom: EffectiveGeometry,
     m: usize,
     weights: &dyn ModelWeights,
+    #[cfg(feature = "with-kernels")] prequant: &mut PreQuantizedInput,
     direct_q8_scratch: &mut DecodeQ8Scratch<'_>,
 ) -> Result<(), K3Error> {
     if m < 4 {
@@ -2343,6 +2527,8 @@ fn project_qkv_direct(
                     name,
                     norm_tok,
                     direct_q8_scratch,
+                    #[cfg(feature = "with-kernels")]
+                    prequant,
                     rows,
                     h_dim,
                     1,
@@ -2354,6 +2540,8 @@ fn project_qkv_direct(
         }
         return Ok(());
     }
+    #[cfg(feature = "with-kernels")]
+    prequant.begin_batch(m, geom.hidden_dim);
     for (out, name, bias_name, rows) in [
         (&mut *q_batch, &keys.attn_q, &keys.attn_q_bias, geom.total_q),
         (
@@ -2374,6 +2562,8 @@ fn project_qkv_direct(
             name,
             norm_batch,
             direct_q8_scratch,
+            #[cfg(feature = "with-kernels")]
+            prequant,
             rows,
             geom.hidden_dim,
             m,
@@ -2387,6 +2577,7 @@ fn project_qkv_direct(
 
 #[expect(
     clippy::too_many_arguments,
+    clippy::too_many_lines,
     reason = "projects Q, K, and V batches with reusable pre-quantized activation scratch"
 )]
 fn project_qkv_layer(
@@ -2400,6 +2591,7 @@ fn project_qkv_layer(
     weights: &dyn ModelWeights,
     layer_cache: Option<&LayerRepackCache>,
     shared_act_buf: &mut QuantizedBatchAct,
+    #[cfg(feature = "with-kernels")] prequant: &mut PreQuantizedInput,
     direct_q8_scratch: &mut DecodeQ8Scratch<'_>,
 ) -> Result<(), K3Error> {
     let Some(lc) = layer_cache else {
@@ -2412,6 +2604,8 @@ fn project_qkv_layer(
             geom,
             m,
             weights,
+            #[cfg(feature = "with-kernels")]
+            prequant,
             direct_q8_scratch,
         );
     };
@@ -2436,8 +2630,20 @@ fn project_qkv_layer(
     } else {
         None
     };
+    #[cfg(feature = "with-kernels")]
+    prequant.begin_batch(m, geom.hidden_dim);
 
     if let Some(mat) = q_mat {
+        #[cfg(feature = "with-kernels")]
+        mat.project_batch_with_act_and_prequant(
+            q_batch,
+            norm_batch,
+            shared_act,
+            Some(prequant),
+            m,
+            true,
+        )?;
+        #[cfg(not(feature = "with-kernels"))]
         mat.project_batch_with_act(q_batch, norm_batch, shared_act, m, true)?;
     } else {
         fill_synthetic_proj(q_batch, norm_batch, geom.total_q, geom.hidden_dim, m, 1.0);
@@ -2453,6 +2659,16 @@ fn project_qkv_layer(
     )?;
 
     if let Some(mat) = k_mat {
+        #[cfg(feature = "with-kernels")]
+        mat.project_batch_with_act_and_prequant(
+            k_batch,
+            norm_batch,
+            shared_act,
+            Some(prequant),
+            m,
+            true,
+        )?;
+        #[cfg(not(feature = "with-kernels"))]
         mat.project_batch_with_act(k_batch, norm_batch, shared_act, m, true)?;
     } else {
         fill_synthetic_proj(k_batch, norm_batch, geom.total_kv, geom.hidden_dim, m, 1.0);
@@ -2468,6 +2684,16 @@ fn project_qkv_layer(
     )?;
 
     if let Some(mat) = v_mat {
+        #[cfg(feature = "with-kernels")]
+        mat.project_batch_with_act_and_prequant(
+            v_batch,
+            norm_batch,
+            shared_act,
+            Some(prequant),
+            m,
+            true,
+        )?;
+        #[cfg(not(feature = "with-kernels"))]
         mat.project_batch_with_act(v_batch, norm_batch, shared_act, m, true)?;
     } else {
         fill_synthetic_proj(v_batch, norm_batch, geom.total_kv, geom.hidden_dim, m, 1.0);
@@ -2657,6 +2883,7 @@ fn execute_layer_swiglu_direct(
     geom: EffectiveGeometry,
     m: usize,
     weights: &dyn ModelWeights,
+    #[cfg(feature = "with-kernels")] prequant: &mut PreQuantizedInput,
     direct_q8_scratch: &mut DecodeQ8Scratch<'_>,
 ) -> Result<(), K3Error> {
     if m < 4 {
@@ -2672,6 +2899,8 @@ fn execute_layer_swiglu_direct(
                 &keys.ffn_gate,
                 norm_tok,
                 direct_q8_scratch,
+                #[cfg(feature = "with-kernels")]
+                prequant,
                 f_dim,
                 h_dim,
                 1,
@@ -2683,6 +2912,8 @@ fn execute_layer_swiglu_direct(
                 &keys.ffn_up,
                 norm_tok,
                 direct_q8_scratch,
+                #[cfg(feature = "with-kernels")]
+                prequant,
                 f_dim,
                 h_dim,
                 1,
@@ -2691,11 +2922,15 @@ fn execute_layer_swiglu_direct(
             )?;
         }
     } else {
+        #[cfg(feature = "with-kernels")]
+        prequant.begin_batch(m, geom.hidden_dim);
         project_batch_direct(
             gate_batch,
             &keys.ffn_gate,
             norm_batch,
             direct_q8_scratch,
+            #[cfg(feature = "with-kernels")]
+            prequant,
             geom.ffn_dim,
             geom.hidden_dim,
             m,
@@ -2707,6 +2942,8 @@ fn execute_layer_swiglu_direct(
             &keys.ffn_up,
             norm_batch,
             direct_q8_scratch,
+            #[cfg(feature = "with-kernels")]
+            prequant,
             geom.ffn_dim,
             geom.hidden_dim,
             m,
@@ -2717,11 +2954,15 @@ fn execute_layer_swiglu_direct(
     swiglu_compat(ffn_act_batch, gate_batch, up_batch)?;
 
     if weights.tensor_count() > 0 || weights.contains_tensor(&keys.ffn_down) {
+        #[cfg(feature = "with-kernels")]
+        prequant.begin_batch(m, geom.ffn_dim);
         project_batch_direct(
             proj_hidden_batch,
             &keys.ffn_down,
             ffn_act_batch,
             direct_q8_scratch,
+            #[cfg(feature = "with-kernels")]
+            prequant,
             geom.hidden_dim,
             geom.ffn_dim,
             m,
@@ -2745,6 +2986,7 @@ fn execute_layer_swiglu_direct(
 
 #[expect(
     clippy::too_many_arguments,
+    clippy::too_many_lines,
     reason = "computes SwiGLU gate, up, and down projections with shared activation scratch"
 )]
 fn execute_layer_swiglu_ffn(
@@ -2761,6 +3003,7 @@ fn execute_layer_swiglu_ffn(
     layer_cache: Option<&LayerRepackCache>,
     shared_hidden_act: &mut QuantizedBatchAct,
     shared_ffn_act: &mut QuantizedBatchAct,
+    #[cfg(feature = "with-kernels")] prequant: &mut PreQuantizedInput,
     direct_q8_scratch: &mut DecodeQ8Scratch<'_>,
 ) -> Result<(), K3Error> {
     let Some(lc) = layer_cache else {
@@ -2775,6 +3018,8 @@ fn execute_layer_swiglu_ffn(
             geom,
             m,
             weights,
+            #[cfg(feature = "with-kernels")]
+            prequant,
             direct_q8_scratch,
         );
     };
@@ -2796,8 +3041,20 @@ fn execute_layer_swiglu_ffn(
     } else {
         None
     };
+    #[cfg(feature = "with-kernels")]
+    prequant.begin_batch(m, geom.hidden_dim);
 
     if let Some(mat) = gate_mat {
+        #[cfg(feature = "with-kernels")]
+        mat.project_batch_with_act_and_prequant(
+            gate_batch,
+            norm_batch,
+            hidden_act,
+            Some(prequant),
+            m,
+            true,
+        )?;
+        #[cfg(not(feature = "with-kernels"))]
         mat.project_batch_with_act(gate_batch, norm_batch, hidden_act, m, true)?;
     } else {
         fill_synthetic_proj(
@@ -2811,6 +3068,16 @@ fn execute_layer_swiglu_ffn(
     }
 
     if let Some(mat) = up_mat {
+        #[cfg(feature = "with-kernels")]
+        mat.project_batch_with_act_and_prequant(
+            up_batch,
+            norm_batch,
+            hidden_act,
+            Some(prequant),
+            m,
+            true,
+        )?;
+        #[cfg(not(feature = "with-kernels"))]
         mat.project_batch_with_act(up_batch, norm_batch, hidden_act, m, true)?;
     } else {
         fill_synthetic_proj(up_batch, norm_batch, geom.ffn_dim, geom.hidden_dim, m, 0.5);
@@ -2825,6 +3092,19 @@ fn execute_layer_swiglu_ffn(
         } else {
             None
         };
+        #[cfg(feature = "with-kernels")]
+        {
+            prequant.begin_batch(m, geom.ffn_dim);
+            cached.project_batch_with_act_and_prequant(
+                proj_hidden_batch,
+                ffn_act_batch,
+                down_act,
+                Some(prequant),
+                m,
+                true,
+            )?;
+        }
+        #[cfg(not(feature = "with-kernels"))]
         cached.project_batch_with_act(proj_hidden_batch, ffn_act_batch, down_act, m, true)?;
         for (h, &p) in hidden_batch.iter_mut().zip(&*proj_hidden_batch) {
             *h += p;

@@ -26,9 +26,10 @@ pub use jero_kernels_rvv::repack::Aligned128;
 use jero_kernels_rvv::repack::{QuantizedActQ8, QuantizedActQ8View, RepackedWeight};
 #[cfg(feature = "with-kernels")]
 use jero_kernels_rvv::{
-    BaselineKernel, Q4_K_M_BLOCK_BYTES, Q4_K_M_BLOCK_ELEMENTS, Q6_K_BLOCK_BYTES,
+    BaselineKernel, PreQuantizedInput, Q4_K_M_BLOCK_BYTES, Q4_K_M_BLOCK_ELEMENTS, Q6_K_BLOCK_BYTES,
     Q6_K_BLOCK_ELEMENTS, Q8_0_BLOCK_BYTES, Q8_0_BLOCK_ELEMENTS, VectorKernel, bf16_to_f32_finite,
-    dequantize_q4_k_m_block, dequantize_q6_k_block, dequantize_q8_0_block, f16_to_f32_finite,
+    dequantize_q4_k_m_block, dequantize_q6_k_block, dequantize_q8_0_block, dequantize_row_bytes,
+    f16_to_f32_finite, matmul_prequant_q8_parallel,
 };
 #[cfg(feature = "with-kernels")]
 pub use jero_kernels_rvv::{dequantize_q4_0_block, dequantize_q5_0_block, dequantize_q5_k_block};
@@ -1049,10 +1050,18 @@ pub const fn quant_block_geometry(quant: QuantType) -> Option<(usize, usize)> {
         QuantType::Q6_K => Some((Q6_K_BLOCK_ELEMENTS, Q6_K_BLOCK_BYTES)),
         QuantType::Q4_1
         | QuantType::Q5_1
-        | QuantType::Q8_1
         | QuantType::Q2_K
         | QuantType::Q3_K
         | QuantType::IQ4_NL
+        | QuantType::IQ2_XXS
+        | QuantType::IQ2_XS
+        | QuantType::IQ2_S
+        | QuantType::IQ1_S
+        | QuantType::IQ1_M
+        | QuantType::IQ3_XXS
+        | QuantType::IQ3_S
+        | QuantType::IQ4_XS => Some((quant.block_elements(), quant.block_bytes())),
+        QuantType::Q8_1
         | QuantType::TQ1_0
         | QuantType::TQ2_0
         | QuantType::I2_S
@@ -1283,10 +1292,31 @@ fn decode_row_payload_to_f32(
         QuantType::Q6_K => decode_blocks_to_f32::<256, 210>(row_raw, out, dequantize_q6_k_block),
         QuantType::Q4_1
         | QuantType::Q5_1
-        | QuantType::Q8_1
         | QuantType::Q2_K
         | QuantType::Q3_K
         | QuantType::IQ4_NL
+        | QuantType::IQ2_XXS
+        | QuantType::IQ2_XS
+        | QuantType::IQ2_S
+        | QuantType::IQ1_S
+        | QuantType::IQ1_M
+        | QuantType::IQ3_XXS
+        | QuantType::IQ3_S
+        | QuantType::IQ4_XS => {
+            #[cfg(feature = "with-kernels")]
+            {
+                dequantize_row_bytes(quant, row_raw, out.len(), out)?;
+            }
+            #[cfg(not(feature = "with-kernels"))]
+            {
+                let _ = (row_raw, out);
+                return Err(K3Error::CapabilityMismatch {
+                    architecture: "llama".to_owned(),
+                    reason: format!("quant {quant:?} decoding requires with-kernels feature"),
+                });
+            }
+        }
+        QuantType::Q8_1
         | QuantType::TQ1_0
         | QuantType::TQ2_0
         | QuantType::I2_S
@@ -1490,6 +1520,30 @@ impl QuantizedBatchAct {
 enum CachedStorage {
     Repacked(RepackedWeight),
     StreamingDense { quant: QuantType, raw: Vec<u8> },
+    StreamingQuant { quant: QuantType, raw: Vec<u8> },
+}
+
+#[inline]
+const fn uses_streaming_quant(quant: QuantType) -> bool {
+    let is_iq = matches!(
+        quant,
+        QuantType::IQ2_XXS
+            | QuantType::IQ2_XS
+            | QuantType::IQ2_S
+            | QuantType::IQ1_S
+            | QuantType::IQ1_M
+            | QuantType::IQ3_XXS
+            | QuantType::IQ3_S
+            | QuantType::IQ4_XS
+    );
+    #[cfg(not(feature = "with-kernels"))]
+    if matches!(
+        quant,
+        QuantType::Q4_1 | QuantType::Q5_1 | QuantType::Q2_K | QuantType::Q3_K | QuantType::IQ4_NL
+    ) {
+        return true;
+    }
+    is_iq
 }
 
 /// Cached `128-byte`-aligned representation of a weight matrix (`[rows, cols]`).
@@ -1564,6 +1618,18 @@ impl CachedMatrix {
             });
         }
 
+        if uses_streaming_quant(quant) {
+            return Ok(Self {
+                rows,
+                cols,
+                quant,
+                storage: CachedStorage::StreamingQuant {
+                    quant,
+                    raw: raw[..expected_bytes].to_vec(),
+                },
+            });
+        }
+
         let repacked = RepackedWeight::from_tensor_with_half_limit(
             tensor,
             rows,
@@ -1596,23 +1662,37 @@ impl CachedMatrix {
         self.quant
     }
 
-    /// Returns the activation quantization group size (`16` for `Q6_K`, `32` for `32`-elem/other
-    /// K-quants, or `None` for dense `F32`/`F16`/`BF16`).
+    /// Returns the activation quantization group size (`16` for `Q6_K`, `Q2_K`, `Q3_K`, and
+    /// `IQ*` super-block formats; `32` for `32`-element and `Q4_K_M`/`Q5_K`/`IQ4_NL` formats;
+    /// or `None` for dense `F32`/`F16`/`BF16`).
     #[must_use]
     pub const fn quant_group_size(&self) -> Option<usize> {
         match self.quant {
-            QuantType::Q6_K => Some(16),
+            QuantType::Q6_K
+            | QuantType::Q2_K
+            | QuantType::Q3_K
+            | QuantType::IQ2_XXS
+            | QuantType::IQ2_XS
+            | QuantType::IQ2_S
+            | QuantType::IQ1_S
+            | QuantType::IQ1_M
+            | QuantType::IQ3_XXS
+            | QuantType::IQ3_S
+            | QuantType::IQ4_XS => Some(16),
             QuantType::Q4_0
+            | QuantType::Q4_1
             | QuantType::Q5_0
+            | QuantType::Q5_1
             | QuantType::Q8_0
             | QuantType::Q4_K_M
-            | QuantType::Q5_K => Some(32),
+            | QuantType::Q5_K
+            | QuantType::IQ4_NL => Some(32),
             _ => None,
         }
     }
 
     /// Returns `true` when backed by `RepackedWeight` (`jero_kernels_rvv::repack` under
-    /// `with-kernels`) rather than `StreamingDense` fallback.
+    /// `with-kernels`) rather than `StreamingDense` / `StreamingQuant` fallback.
     #[must_use]
     pub const fn uses_repacked_storage(&self) -> bool {
         matches!(self.storage, CachedStorage::Repacked(_))
@@ -1623,7 +1703,8 @@ impl CachedMatrix {
     pub fn aligned_bytes(&self) -> usize {
         match &self.storage {
             CachedStorage::Repacked(w) => w.aligned_bytes(),
-            CachedStorage::StreamingDense { raw, .. } => raw.len(),
+            CachedStorage::StreamingDense { raw, .. }
+            | CachedStorage::StreamingQuant { raw, .. } => raw.len(),
         }
     }
 
@@ -1637,6 +1718,23 @@ impl CachedMatrix {
         &self,
         output: &mut [f32],
         act: &DecodeActQ8View<'_>,
+        parallel: bool,
+    ) -> Result<(), K3Error> {
+        self.gemv_with_act_view_and_q8_scratch(output, act, None, parallel)
+    }
+
+    /// Executes single-token GEMV (`[1, cols] x [rows, cols]^T -> [rows]`) over a reusable
+    /// [`DecodeActQ8View`], optionally reusing caller-provided [`crate::decode_gemv::DecodeQ8Scratch`]
+    /// so sibling `StreamingQuant` projections share quantized `BlockQ8_0` / `BlockQ8K` activations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`K3Error::TensorBoundsError`] when dimensions do not match `self.rows()` / `self.cols()`.
+    pub fn gemv_with_act_view_and_q8_scratch(
+        &self,
+        output: &mut [f32],
+        act: &DecodeActQ8View<'_>,
+        q8_scratch: Option<&mut crate::decode_gemv::DecodeQ8Scratch<'_>>,
         parallel: bool,
     ) -> Result<(), K3Error> {
         let input = act.raw_f32();
@@ -1664,6 +1762,24 @@ impl CachedMatrix {
                     output, input, raw, *quant, 1, self.rows, self.cols, parallel,
                 );
                 Ok(())
+            }
+            CachedStorage::StreamingQuant { quant, raw } => {
+                let dims = [self.cols, self.rows];
+                let view = TensorView::from_bytes("CachedMatrix", *quant, &dims, 0, raw)?;
+                let workers = if parallel && !cfg!(miri) {
+                    rayon::current_num_threads().max(1)
+                } else {
+                    1
+                };
+                if let Some(scratch) = q8_scratch {
+                    crate::decode_gemv::gemv_decode_projection_with_workers(
+                        output, &view, input, scratch, workers,
+                    )
+                } else {
+                    crate::decode_gemv::gemv_decode_projection_with_thread_scratch(
+                        output, &view, input, workers,
+                    )
+                }
             }
             CachedStorage::Repacked(repacked) => {
                 run_repacked_gemv_view_panels(repacked, output, &act.view, self.rows, parallel)
@@ -1744,6 +1860,32 @@ impl CachedMatrix {
         m: usize,
         parallel: bool,
     ) -> Result<(), K3Error> {
+        #[cfg(feature = "with-kernels")]
+        {
+            self.project_batch_with_act_and_prequant(output, input, pre_act, None, m, parallel)
+        }
+        #[cfg(not(feature = "with-kernels"))]
+        {
+            self.project_batch_with_act_inner(output, input, pre_act, m, parallel)
+        }
+    }
+
+    /// Projects `[m, cols]` into `[m, rows]`, reusing both [`QuantizedBatchAct`] (for repacked
+    /// matrices) and [`PreQuantizedInput`] (for `IQ*` / streaming quantized matrices).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`K3Error::TensorBoundsError`] if `output.len() != m * rows` or `input.len() != m * cols`.
+    #[cfg(feature = "with-kernels")]
+    pub fn project_batch_with_act_and_prequant(
+        &self,
+        output: &mut [f32],
+        input: &[f32],
+        pre_act: Option<&QuantizedBatchAct>,
+        prequant: Option<&mut PreQuantizedInput>,
+        m: usize,
+        parallel: bool,
+    ) -> Result<(), K3Error> {
         let expected_out = m.saturating_mul(self.rows);
         let expected_in = m.saturating_mul(self.cols);
         if output.len() != expected_out || input.len() != expected_in {
@@ -1771,6 +1913,67 @@ impl CachedMatrix {
                     output, input, raw, *quant, m, self.rows, self.cols, parallel,
                 );
                 Ok(())
+            }
+            CachedStorage::StreamingQuant { quant, raw } => project_streaming_quant(
+                output, input, raw, *quant, m, self.rows, self.cols, prequant, parallel,
+            ),
+            CachedStorage::Repacked(repacked) => {
+                let owned_act: QuantizedActQ8;
+                let act: &QuantizedActQ8 = match pre_act {
+                    Some(pa) if pa.m() == m && pa.cols() == self.cols => &pa.inner,
+                    _ => {
+                        owned_act = QuantizedActQ8::quantize(input, m, self.cols)?;
+                        &owned_act
+                    }
+                };
+                run_repacked_gemm_panels(repacked, output, act, m, self.rows, parallel)
+            }
+        }
+    }
+
+    #[cfg(not(feature = "with-kernels"))]
+    fn project_batch_with_act_inner(
+        &self,
+        output: &mut [f32],
+        input: &[f32],
+        pre_act: Option<&QuantizedBatchAct>,
+        m: usize,
+        parallel: bool,
+    ) -> Result<(), K3Error> {
+        let expected_out = m.saturating_mul(self.rows);
+        let expected_in = m.saturating_mul(self.cols);
+        if output.len() != expected_out || input.len() != expected_in {
+            return Err(K3Error::TensorBoundsError {
+                tensor_name: "CachedMatrix".to_owned(),
+                offset: 0,
+                byte_len: output.len(),
+                buffer_len: expected_out,
+                reason: format!(
+                    "CachedMatrix dimension mismatch: m={m}, rows={}, cols={}, in={}, out={}",
+                    self.rows,
+                    self.cols,
+                    input.len(),
+                    output.len()
+                ),
+            });
+        }
+        if m == 0 {
+            return Ok(());
+        }
+
+        match &self.storage {
+            CachedStorage::StreamingDense { quant, raw } => {
+                project_streaming_dense(
+                    output, input, raw, *quant, m, self.rows, self.cols, parallel,
+                );
+                Ok(())
+            }
+            CachedStorage::StreamingQuant { quant, raw } => {
+                let _ = (raw, parallel);
+                Err(K3Error::CapabilityMismatch {
+                    architecture: "llama".to_owned(),
+                    reason: format!("quant {quant:?} requires with-kernels feature"),
+                })
             }
             CachedStorage::Repacked(repacked) => {
                 let owned_act: QuantizedActQ8;
@@ -1969,6 +2172,50 @@ fn run_repacked_gemm_panels(
 
     let _ = parallel;
     repacked.gemm_rows(output, act, 0..rows)
+}
+
+#[cfg(feature = "with-kernels")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "streaming quantized fallback projects IQ* / raw matrices across M>=1 tokens"
+)]
+fn project_streaming_quant(
+    output: &mut [f32],
+    input: &[f32],
+    raw: &[u8],
+    quant: QuantType,
+    m: usize,
+    rows: usize,
+    cols: usize,
+    prequant: Option<&mut PreQuantizedInput>,
+    parallel: bool,
+) -> Result<(), K3Error> {
+    let dims = [cols, rows];
+    let view = TensorView::from_bytes("CachedMatrix", quant, &dims, 0, raw)?;
+    if m < 4 && prequant.is_none() {
+        let workers = if parallel && !cfg!(miri) {
+            rayon::current_num_threads().max(1)
+        } else {
+            1
+        };
+        for tok in 0..m {
+            let x_row = &input[tok * cols..(tok + 1) * cols];
+            let out_row = &mut output[tok * rows..(tok + 1) * rows];
+            crate::decode_gemv::gemv_decode_projection_with_thread_scratch(
+                out_row, &view, x_row, workers,
+            )?;
+        }
+        return Ok(());
+    }
+    let mut local_pq;
+    let pq = if let Some(existing) = prequant {
+        existing
+    } else {
+        local_pq = PreQuantizedInput::new();
+        local_pq.begin_batch(m, cols);
+        &mut local_pq
+    };
+    matmul_prequant_q8_parallel(output, &view, input, pq, m)
 }
 
 #[expect(
@@ -3187,7 +3434,9 @@ mod tests {
         let cached = CachedMatrix::repack(&view, rows, cols).unwrap();
         let repacked = match &cached.storage {
             CachedStorage::Repacked(w) => w,
-            CachedStorage::StreamingDense { .. } => panic!("expected Repacked storage"),
+            CachedStorage::StreamingDense { .. } | CachedStorage::StreamingQuant { .. } => {
+                panic!("expected Repacked storage")
+            }
         };
         let input: Vec<f32> = (0..m * cols)
             .map(|i| {
