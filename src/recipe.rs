@@ -10,8 +10,8 @@ use std::cell::RefCell;
 
 use jero_core::{
     ArchRecipe, ExecutionContext, GgufArray, GgufFile, GgufValue, K3Error, KvCacheView, KvGeometry,
-    ModelMetadata, ModelWeights, QuantType, ScratchScope, ScratchWorkspace, TensorDescriptor,
-    TensorView,
+    ModelMetadata, ModelWeights, QuantType, SafeTensorsFile, ScratchScope, ScratchWorkspace,
+    TensorDescriptor, TensorView,
 };
 
 #[cfg(feature = "with-kernels")]
@@ -183,7 +183,7 @@ thread_local! {
     static LLAMA_INV_FREQ_CACHE: RefCell<Option<(CachedInvFreqKey, Vec<f32>)>> = const { RefCell::new(None) };
 }
 
-fn fill_inv_freq_cached(
+pub(crate) fn fill_inv_freq_cached(
     rotary_dim: usize,
     theta: f32,
     scaling: Option<&RopeScalingConfig>,
@@ -213,7 +213,7 @@ fn fill_inv_freq_cached(
     Ok(())
 }
 
-fn get_or_compute_inv_freq_vec(
+pub(crate) fn get_or_compute_inv_freq_vec(
     rotary_dim: usize,
     theta: f32,
     scaling: Option<&RopeScalingConfig>,
@@ -282,16 +282,16 @@ impl Default for LlamaRecipe {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct EffectiveGeometry {
-    num_layers: usize,
-    hidden_dim: usize,
-    ffn_dim: usize,
-    n_heads_q: usize,
-    n_heads_kv: usize,
-    head_d_even: usize,
-    rotary_dim: usize,
-    total_q: usize,
-    total_kv: usize,
+pub(crate) struct EffectiveGeometry {
+    pub(crate) num_layers: usize,
+    pub(crate) hidden_dim: usize,
+    pub(crate) ffn_dim: usize,
+    pub(crate) n_heads_q: usize,
+    pub(crate) n_heads_kv: usize,
+    pub(crate) head_d_even: usize,
+    pub(crate) rotary_dim: usize,
+    pub(crate) total_q: usize,
+    pub(crate) total_kv: usize,
 }
 
 impl LlamaRecipe {
@@ -370,12 +370,15 @@ impl LlamaRecipe {
     /// Hydrates a [`LlamaRecipe`] from parsed GGUF [`ModelMetadata`] and tensor descriptors.
     #[must_use]
     pub fn from_metadata(meta: &ModelMetadata) -> Self {
-        let mut recipe = match meta.architecture() {
+        let recipe = match meta.architecture() {
             "llama4" => Self::new_llama4(),
             "qwen2" => Self::new_qwen2(),
             _ => Self::new(),
         };
+        Self::hydrate_from_metadata(recipe, meta)
+    }
 
+    pub(crate) fn hydrate_from_metadata(mut recipe: Self, meta: &ModelMetadata) -> Self {
         let hidden_dim = if meta.embedding_dim() > 0 {
             meta.embedding_dim()
         } else if let Some(norm) = meta
@@ -467,7 +470,45 @@ impl LlamaRecipe {
             recipe.rotary_dim = Some(rd);
         }
 
+        if let Some(ec) = meta.expert_count().filter(|&v| v > 0) {
+            recipe.expert_count = ec;
+        }
+        if let Some(eu) = meta.expert_used_count().filter(|&v| v > 0) {
+            recipe.expert_used_count = eu;
+        }
+
         recipe
+    }
+
+    pub(crate) fn from_gguf_for_arch(
+        gguf: &GgufFile<'_>,
+        expected_arch: &'static str,
+        defaults: Self,
+    ) -> Result<Self, K3Error> {
+        let arch = gguf.architecture();
+        if arch != expected_arch {
+            return Err(K3Error::CapabilityMismatch {
+                architecture: arch.to_owned(),
+                reason: format!("expected architecture '{expected_arch}', got '{arch}'"),
+            });
+        }
+        let recipe = Self::hydrate_from_metadata(defaults, gguf.metadata());
+        Self::hydrate_from_gguf_with_arch(recipe, gguf, arch)
+    }
+
+    pub(crate) fn from_safetensors_for_arch(
+        st: &SafeTensorsFile<'_>,
+        expected_arch: &'static str,
+        defaults: Self,
+    ) -> Result<Self, K3Error> {
+        let arch = st.architecture();
+        if arch != expected_arch {
+            return Err(K3Error::CapabilityMismatch {
+                architecture: arch.to_owned(),
+                reason: format!("expected architecture '{expected_arch}', got '{arch}'"),
+            });
+        }
+        Ok(Self::hydrate_from_metadata(defaults, st.metadata()))
     }
 
     /// Hydrates a [`LlamaRecipe`] from a full [`GgufFile`], reading architecture-prefixed KV
@@ -490,8 +531,15 @@ impl LlamaRecipe {
             });
         }
 
-        let mut recipe = Self::from_metadata(gguf.metadata());
+        let recipe = Self::from_metadata(gguf.metadata());
+        Self::hydrate_from_gguf_with_arch(recipe, gguf, arch)
+    }
 
+    fn hydrate_from_gguf_with_arch(
+        mut recipe: Self,
+        gguf: &GgufFile<'_>,
+        arch: &str,
+    ) -> Result<Self, K3Error> {
         let ffn_key = format!("{arch}.feed_forward_length");
         if let Some(ffn) = gguf.metadata_value(&ffn_key).and_then(GgufValue::as_usize)
             && ffn > 0
@@ -730,7 +778,7 @@ impl LlamaRecipe {
         self.decode_step_inner(ctx, weights, Some(cache))
     }
 
-    fn prefill_step_inner(
+    pub(crate) fn prefill_step_inner(
         &self,
         ctx: &mut ExecutionContext<'_>,
         weights: &dyn ModelWeights,
@@ -884,7 +932,7 @@ impl LlamaRecipe {
         Ok((geom, None))
     }
 
-    fn decode_step_inner(
+    pub(crate) fn decode_step_inner(
         &self,
         ctx: &mut ExecutionContext<'_>,
         weights: &dyn ModelWeights,
@@ -1509,7 +1557,7 @@ impl LlamaRecipe {
         Ok(())
     }
 
-    fn resolve_rotary_dim(&self, head_d_even: usize) -> Result<usize, K3Error> {
+    pub(crate) fn resolve_rotary_dim(&self, head_d_even: usize) -> Result<usize, K3Error> {
         let Some(rd) = self.rotary_dim else {
             return Ok(head_d_even);
         };
@@ -1524,7 +1572,7 @@ impl LlamaRecipe {
         Ok(rd)
     }
 
-    fn resolve_geometry(
+    pub(crate) fn resolve_geometry(
         &self,
         weights: &dyn ModelWeights,
         logits_len: usize,
@@ -1748,7 +1796,7 @@ impl LlamaRecipe {
         self.resolve_heads_from_totals(q_rows, k_rows)
     }
 
-    fn embed_tokens(
+    pub(crate) fn embed_tokens(
         tokens: &[u32],
         hidden_batch: &mut [f32],
         hidden_dim: usize,
@@ -1799,7 +1847,7 @@ impl LlamaRecipe {
         clippy::too_many_arguments,
         reason = "passes explicit cached 1D norm or fallback tensor name alongside batch dimensions"
     )]
-    fn apply_rmsnorm_batch(
+    pub(crate) fn apply_rmsnorm_batch(
         &self,
         output: &mut [f32],
         input: &[f32],
@@ -2156,7 +2204,7 @@ impl LlamaRecipe {
         Ok(final_hidden)
     }
 
-    fn project_logits(
+    pub(crate) fn project_logits(
         ctx: &mut ExecutionContext<'_>,
         hidden: &[f32],
         weights: &dyn ModelWeights,
@@ -2206,62 +2254,29 @@ impl LlamaRecipe {
         }
         Ok(())
     }
-}
 
-impl ArchRecipe for LlamaRecipe {
-    fn architecture_id(&self) -> &'static str {
-        self.architecture
-    }
-
-    fn target_layouts(&self) -> &'static [&'static str] {
-        &["native", "ime_tile_8x16"]
-    }
-
-    fn supports_quant(&self, quant: QuantType) -> bool {
-        matches!(
-            quant,
-            QuantType::F32
-                | QuantType::F16
-                | QuantType::BF16
-                | QuantType::Q4_0
-                | QuantType::Q5_0
-                | QuantType::Q8_0
-                | QuantType::Q4_K_M
-                | QuantType::Q5_K
-                | QuantType::Q6_K
-        ) || (cfg!(feature = "with-kernels")
-            && matches!(
-                quant,
-                QuantType::Q4_1
-                    | QuantType::Q5_1
-                    | QuantType::Q2_K
-                    | QuantType::Q3_K
-                    | QuantType::IQ4_NL
-                    | QuantType::IQ2_XXS
-                    | QuantType::IQ2_XS
-                    | QuantType::IQ2_S
-                    | QuantType::IQ1_S
-                    | QuantType::IQ1_M
-                    | QuantType::IQ3_XXS
-                    | QuantType::IQ3_S
-                    | QuantType::IQ4_XS
-            ))
-    }
-
-    fn validate_model(
+    pub(crate) fn validate_model_for_arch(
         &self,
+        expected_arch: &'static str,
         metadata: &ModelMetadata,
         weights: &dyn ModelWeights,
     ) -> Result<(), K3Error> {
         let arch = metadata.architecture();
-        if !matches!(arch, "llama" | "llama4" | "qwen2") {
+        if arch != expected_arch {
             return Err(K3Error::CapabilityMismatch {
                 architecture: arch.to_owned(),
-                reason: format!(
-                    "LlamaRecipe supports 'llama', 'llama4', and 'qwen2', got '{arch}'"
-                ),
+                reason: format!("expected architecture '{expected_arch}', got '{arch}'"),
             });
         }
+        self.validate_model_body(arch, metadata, weights)
+    }
+
+    pub(crate) fn validate_model_body(
+        &self,
+        arch: &str,
+        metadata: &ModelMetadata,
+        weights: &dyn ModelWeights,
+    ) -> Result<(), K3Error> {
         if self.n_heads_kv == 0
             || self.n_heads_q < self.n_heads_kv
             || self.n_heads_q % self.n_heads_kv != 0
@@ -2343,6 +2358,64 @@ impl ArchRecipe for LlamaRecipe {
         }
 
         Ok(())
+    }
+}
+
+impl ArchRecipe for LlamaRecipe {
+    fn architecture_id(&self) -> &'static str {
+        self.architecture
+    }
+
+    fn target_layouts(&self) -> &'static [&'static str] {
+        &["native", "ime_tile_8x16"]
+    }
+
+    fn supports_quant(&self, quant: QuantType) -> bool {
+        matches!(
+            quant,
+            QuantType::F32
+                | QuantType::F16
+                | QuantType::BF16
+                | QuantType::Q4_0
+                | QuantType::Q5_0
+                | QuantType::Q8_0
+                | QuantType::Q4_K_M
+                | QuantType::Q5_K
+                | QuantType::Q6_K
+        ) || (cfg!(feature = "with-kernels")
+            && matches!(
+                quant,
+                QuantType::Q4_1
+                    | QuantType::Q5_1
+                    | QuantType::Q2_K
+                    | QuantType::Q3_K
+                    | QuantType::IQ4_NL
+                    | QuantType::IQ2_XXS
+                    | QuantType::IQ2_XS
+                    | QuantType::IQ2_S
+                    | QuantType::IQ1_S
+                    | QuantType::IQ1_M
+                    | QuantType::IQ3_XXS
+                    | QuantType::IQ3_S
+                    | QuantType::IQ4_XS
+            ))
+    }
+
+    fn validate_model(
+        &self,
+        metadata: &ModelMetadata,
+        weights: &dyn ModelWeights,
+    ) -> Result<(), K3Error> {
+        let arch = metadata.architecture();
+        if !matches!(arch, "llama" | "llama4" | "qwen2") {
+            return Err(K3Error::CapabilityMismatch {
+                architecture: arch.to_owned(),
+                reason: format!(
+                    "LlamaRecipe supports 'llama', 'llama4', and 'qwen2', got '{arch}'"
+                ),
+            });
+        }
+        self.validate_model_body(arch, metadata, weights)
     }
 
     fn prefill_step(
@@ -2427,7 +2500,7 @@ fn validate_cache_geometry(
     Ok(())
 }
 
-fn compute_decode_scratch_bytes(
+pub(crate) fn compute_decode_scratch_bytes(
     num_layers: usize,
     hidden_dim: usize,
     ffn_dim: usize,
@@ -2472,7 +2545,7 @@ fn compute_decode_scratch_bytes(
     clippy::too_many_arguments,
     reason = "single-token zero-allocation decode projection sharing DecodeQ8Scratch"
 )]
-fn project_decode_direct(
+pub(crate) fn project_decode_direct(
     out: &mut [f32],
     tensor_name: &str,
     x_f32: &[f32],
@@ -2508,7 +2581,7 @@ fn project_decode_direct(
     clippy::too_many_arguments,
     reason = "direct prefill projection without cold RepackedWeight repacking"
 )]
-fn project_batch_direct(
+pub(crate) fn project_batch_direct(
     out: &mut [f32],
     tensor_name: &str,
     x_batch: &[f32],
@@ -2908,7 +2981,7 @@ fn resolve_kv_geometry(
     clippy::too_many_arguments,
     reason = "manages layer KV cache append and batched causal GQA execution with caller scratch"
 )]
-fn execute_layer_causal_gqa(
+pub(crate) fn execute_layer_causal_gqa(
     layer: usize,
     start_pos: usize,
     m: usize,
@@ -3583,7 +3656,7 @@ fn execute_moe_ffn_token(
     Ok(())
 }
 
-fn add_optional_bias(
+pub(crate) fn add_optional_bias(
     batch: &mut [f32],
     bias_name: &str,
     cached_bias: Option<&Aligned128F32>,
@@ -3613,7 +3686,7 @@ fn add_optional_bias(
     Ok(())
 }
 
-fn fill_synthetic_proj(
+pub(crate) fn fill_synthetic_proj(
     out: &mut [f32],
     input: &[f32],
     out_dim: usize,
@@ -3627,7 +3700,12 @@ fn fill_synthetic_proj(
     }
 }
 
-fn rmsnorm_row(output: &mut [f32], input: &[f32], weight: &[f32], eps: f32) -> Result<(), K3Error> {
+pub(crate) fn rmsnorm_row(
+    output: &mut [f32],
+    input: &[f32],
+    weight: &[f32],
+    eps: f32,
+) -> Result<(), K3Error> {
     #[cfg(feature = "with-kernels")]
     {
         BaselineKernel::new().rmsnorm(output, input, weight, eps)
@@ -4117,7 +4195,7 @@ fn gqa_attention_prefill_portable(
     Ok(())
 }
 
-fn swiglu_compat(out: &mut [f32], gate: &[f32], up: &[f32]) -> Result<(), K3Error> {
+pub(crate) fn swiglu_compat(out: &mut [f32], gate: &[f32], up: &[f32]) -> Result<(), K3Error> {
     #[cfg(feature = "with-kernels")]
     {
         swiglu_f32(out, gate, up)
@@ -4198,7 +4276,7 @@ const fn gcd_usize(mut a: usize, mut b: usize) -> usize {
     a
 }
 
-fn missing_tensor_err(tensor_name: &str) -> K3Error {
+pub(crate) fn missing_tensor_err(tensor_name: &str) -> K3Error {
     K3Error::TensorBoundsError {
         tensor_name: tensor_name.to_owned(),
         offset: 0,
@@ -4253,7 +4331,10 @@ fn read_orig_ctx_len_meta(gguf: &GgufFile<'_>, arch: &str) -> Result<Option<usiz
     Ok(None)
 }
 
-fn read_f32_array_meta(gguf: &GgufFile<'_>, key: &str) -> Result<Option<Vec<f32>>, K3Error> {
+pub(crate) fn read_f32_array_meta(
+    gguf: &GgufFile<'_>,
+    key: &str,
+) -> Result<Option<Vec<f32>>, K3Error> {
     let Some(val) = gguf.metadata_value(key) else {
         return Ok(None);
     };

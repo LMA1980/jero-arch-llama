@@ -2224,7 +2224,7 @@ fn project_streaming_quant(
     clippy::too_many_arguments,
     reason = "streaming dense fallback operates directly on flat slice dimensions"
 )]
-fn project_streaming_dense(
+pub(crate) fn project_streaming_dense(
     output: &mut [f32],
     input: &[f32],
     raw: &[u8],
