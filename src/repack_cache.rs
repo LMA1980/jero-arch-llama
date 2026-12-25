@@ -1061,11 +1061,8 @@ pub const fn quant_block_geometry(quant: QuantType) -> Option<(usize, usize)> {
         | QuantType::IQ3_XXS
         | QuantType::IQ3_S
         | QuantType::IQ4_XS => Some((quant.block_elements(), quant.block_bytes())),
-        QuantType::Q8_1
-        | QuantType::TQ1_0
-        | QuantType::TQ2_0
-        | QuantType::I2_S
-        | QuantType::MXFP4 => None,
+        // Unsupported formats (including Q8_1, TQ1_0, TQ2_0, I2_S, MXFP4, NVFP4, MXFP8).
+        _ => None,
     }
 }
 
@@ -1316,11 +1313,8 @@ fn decode_row_payload_to_f32(
                 });
             }
         }
-        QuantType::Q8_1
-        | QuantType::TQ1_0
-        | QuantType::TQ2_0
-        | QuantType::I2_S
-        | QuantType::MXFP4 => {
+        // Unsupported formats (including Q8_1, TQ1_0, TQ2_0, I2_S, MXFP4, NVFP4, MXFP8).
+        _ => {
             return Err(K3Error::CapabilityMismatch {
                 architecture: "llama".to_owned(),
                 reason: format!("unsupported quant {quant:?}"),
