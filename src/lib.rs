@@ -6,11 +6,21 @@
 //! frequency-scaled `RoPE` on both `Q` and `K`, `128-byte`-aligned cached weight repacking,
 //! batched multi-token `prefill_step` GEMMs, and row-parallel multi-threaded projections.
 
+pub mod apertus;
+pub mod compact_variants;
 pub mod decode_gemv;
 pub mod dispatch;
 pub mod recipe;
 pub mod repack_cache;
 
+pub use apertus::{
+    ApertusRecipe, XIELU_DEFAULT_BETA, XIELU_DEFAULT_EPS, softplus_f32, xielu_f32, xielu_inplace,
+    xielu_params_from_raw,
+};
+pub use compact_variants::{
+    BeamRecipe, Bienenelfe1Recipe, ErgoRecipe, K2HorizonRecipe, Kolibri1Recipe, LagunaRecipe,
+    MellumRecipe,
+};
 pub use decode_gemv::{
     BlockQ8_0, BlockQ8K, DecodeQ8Scratch, LayerKeyTable, LayerTensorKeys, bytes_as_q8_0_blocks_mut,
     bytes_as_q8_k_blocks_mut, ensure_global_layer_keys, gemv_decode_projection,

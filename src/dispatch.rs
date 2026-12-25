@@ -106,10 +106,6 @@ fn block_dequant_dot<const N: usize, const B: usize>(
 
 /// Computes the exact dequantized `f32` dot product of row `row` (`cols` elements) with `hidden`.
 #[must_use]
-#[expect(
-    clippy::too_many_lines,
-    reason = "dequantized scalar row dot dispatch across all quantized formats"
-)]
 pub fn compute_row_dot(
     row: usize,
     cols: usize,
@@ -214,11 +210,8 @@ pub fn compute_row_dot(
                 0.0
             }
         }
-        QuantType::Q8_1
-        | QuantType::TQ1_0
-        | QuantType::TQ2_0
-        | QuantType::I2_S
-        | QuantType::MXFP4 => 0.0,
+        // Unsupported formats (including Q8_1, TQ1_0, TQ2_0, I2_S, MXFP4, NVFP4, MXFP8).
+        _ => 0.0,
     }
 }
 
