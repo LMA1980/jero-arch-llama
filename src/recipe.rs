@@ -98,8 +98,9 @@ use crate::dispatch::{PhaseLayout, project_lm_head_row_split};
 use crate::repack_cache::{
     Aligned128F32, CachedFallbackGeometry, CachedLayerBiasFlags, CachedMatrix, DecodeActQ8View,
     LayerRepackCache, LmHeadCache, ModelRepackCache, QuantizedBatchAct, decode_row_to_f32,
-    get_or_decode_1d_f32, get_or_repack, lookup_fallback_geometry, lookup_fallback_layer_biases,
-    quant_block_geometry, resolve_2d_dims, set_active_model_anchor, store_fallback_geometry,
+    get_or_decode_1d_f32, get_or_repack, lookup_fallback_geometry, lookup_fallback_layer_state,
+    lookup_fallback_output_norm, quant_block_geometry, resolve_2d_dims, set_active_model_anchor,
+    store_fallback_geometry,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -828,6 +829,10 @@ impl LlamaRecipe {
         clippy::type_complexity,
         reason = "internal decode geometry and anchor tuple"
     )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "resolve_decode_geometry computes effective dims, RoPE, and fallback flags"
+    )]
     fn resolve_decode_geometry(
         &self,
         weights: &dyn ModelWeights,
@@ -897,6 +902,7 @@ impl LlamaRecipe {
             let has_output_weight = weights.contains_tensor("output.weight");
             let key_table = ensure_global_layer_keys(geom.num_layers);
             let mut layer_biases = Vec::with_capacity(geom.num_layers);
+            let mut layer_norms = Vec::with_capacity(geom.num_layers);
             for keys in key_table.as_slice().iter().take(geom.num_layers) {
                 layer_biases.push(CachedLayerBiasFlags::from_qkvo([
                     weights.contains_tensor(&keys.attn_q_bias),
@@ -904,7 +910,23 @@ impl LlamaRecipe {
                     weights.contains_tensor(&keys.attn_v_bias),
                     weights.contains_tensor(&keys.attn_output_bias),
                 ]));
+                let attn_n = weights
+                    .tensor(&keys.attn_norm)
+                    .ok()
+                    .and_then(|t| Aligned128F32::from_tensor(&t, geom.hidden_dim, true).ok())
+                    .map(std::sync::Arc::new);
+                let ffn_n = weights
+                    .tensor(&keys.ffn_norm)
+                    .ok()
+                    .and_then(|t| Aligned128F32::from_tensor(&t, geom.hidden_dim, true).ok())
+                    .map(std::sync::Arc::new);
+                layer_norms.push((attn_n, ffn_n));
             }
+            let output_norm = weights
+                .tensor("output_norm.weight")
+                .ok()
+                .and_then(|t| Aligned128F32::from_tensor(&t, geom.hidden_dim, true).ok())
+                .map(std::sync::Arc::new);
             let anchor_tok = store_fallback_geometry(
                 &emb_tensor,
                 CachedFallbackGeometry {
@@ -923,6 +945,8 @@ impl LlamaRecipe {
                     has_output_weight,
                 },
                 layer_biases,
+                layer_norms,
+                output_norm,
             );
             return Ok((geom, Some((has_output_weight, anchor_tok))));
         }
@@ -1096,18 +1120,23 @@ impl LlamaRecipe {
 
         for (layer, keys) in layer_keys.iter().take(geom.num_layers).enumerate() {
             let layer_cache = cache.and_then(|c| c.layer(layer));
-            let fallback_biases =
+            let (fallback_biases, fb_attn_norm, fb_ffn_norm) =
                 if let (None, Some((_, anchor_tok))) = (layer_cache, fallback_meta) {
-                    lookup_fallback_layer_biases(anchor_tok, layer)
+                    match lookup_fallback_layer_state(anchor_tok, layer) {
+                        Some((b, an, fn_)) => (Some(b), an, fn_),
+                        None => (None, None, None),
+                    }
                 } else {
-                    None
+                    (None, None, None)
                 };
 
             self.apply_rmsnorm_batch(
                 norm,
                 hidden,
                 &keys.attn_norm,
-                layer_cache.map(|lc| &lc.attn_norm),
+                layer_cache
+                    .map(|lc| &lc.attn_norm)
+                    .or(fb_attn_norm.as_deref()),
                 geom.hidden_dim,
                 1,
                 weights,
@@ -1187,17 +1216,58 @@ impl LlamaRecipe {
             } else {
                 // Pre-quantize `norm` lazily once in `q8_scratch` and share across Q, K, and V.
                 q8_scratch.invalidate();
-                project_decode_direct(
+                #[cfg(all(feature = "with-kernels", not(miri)))]
+                let fused_qkv_ok = try_project_decode_qkv_group_q8_0(
                     q,
+                    k,
+                    v,
                     &keys.attn_q,
+                    &keys.attn_k,
+                    &keys.attn_v,
                     norm,
                     &mut q8_scratch,
                     geom.total_q,
+                    geom.total_kv,
                     geom.hidden_dim,
                     weights,
-                    synthetic_mode,
-                    1.0,
                 )?;
+                #[cfg(not(all(feature = "with-kernels", not(miri))))]
+                let fused_qkv_ok = false;
+                if !fused_qkv_ok {
+                    project_decode_direct(
+                        q,
+                        &keys.attn_q,
+                        norm,
+                        &mut q8_scratch,
+                        geom.total_q,
+                        geom.hidden_dim,
+                        weights,
+                        synthetic_mode,
+                        1.0,
+                    )?;
+                    project_decode_direct(
+                        k,
+                        &keys.attn_k,
+                        norm,
+                        &mut q8_scratch,
+                        geom.total_kv,
+                        geom.hidden_dim,
+                        weights,
+                        synthetic_mode,
+                        1.0,
+                    )?;
+                    project_decode_direct(
+                        v,
+                        &keys.attn_v,
+                        norm,
+                        &mut q8_scratch,
+                        geom.total_kv,
+                        geom.hidden_dim,
+                        weights,
+                        synthetic_mode,
+                        1.0,
+                    )?;
+                }
                 add_optional_bias(
                     q,
                     &keys.attn_q_bias,
@@ -1207,18 +1277,6 @@ impl LlamaRecipe {
                     1,
                     weights,
                 )?;
-
-                project_decode_direct(
-                    k,
-                    &keys.attn_k,
-                    norm,
-                    &mut q8_scratch,
-                    geom.total_kv,
-                    geom.hidden_dim,
-                    weights,
-                    synthetic_mode,
-                    1.0,
-                )?;
                 add_optional_bias(
                     k,
                     &keys.attn_k_bias,
@@ -1227,18 +1285,6 @@ impl LlamaRecipe {
                     geom.total_kv,
                     1,
                     weights,
-                )?;
-
-                project_decode_direct(
-                    v,
-                    &keys.attn_v,
-                    norm,
-                    &mut q8_scratch,
-                    geom.total_kv,
-                    geom.hidden_dim,
-                    weights,
-                    synthetic_mode,
-                    1.0,
                 )?;
                 add_optional_bias(
                     v,
@@ -1349,7 +1395,9 @@ impl LlamaRecipe {
                 norm,
                 hidden,
                 &keys.ffn_norm,
-                layer_cache.map(|lc| &lc.ffn_norm),
+                layer_cache
+                    .map(|lc| &lc.ffn_norm)
+                    .or(fb_ffn_norm.as_deref()),
                 geom.hidden_dim,
                 1,
                 weights,
@@ -1445,29 +1493,64 @@ impl LlamaRecipe {
                 )?;
             } else {
                 q8_scratch.invalidate();
-                project_decode_direct(
-                    gate,
-                    &keys.ffn_gate,
-                    norm,
-                    &mut q8_scratch,
-                    geom.ffn_dim,
-                    geom.hidden_dim,
-                    weights,
-                    synthetic_mode,
-                    1.0,
-                )?;
-                project_decode_direct(
-                    up,
-                    &keys.ffn_up,
-                    norm,
-                    &mut q8_scratch,
-                    geom.ffn_dim,
-                    geom.hidden_dim,
-                    weights,
-                    synthetic_mode,
-                    0.5,
-                )?;
-                swiglu_compat(ffn_act, gate, up)?;
+                #[cfg(all(feature = "with-kernels", not(miri)))]
+                let fused_gu_ok = if !synthetic_mode || weights.contains_tensor(&keys.ffn_down) {
+                    try_project_decode_swiglu_q8_0(
+                        ffn_act,
+                        &keys.ffn_gate,
+                        &keys.ffn_up,
+                        norm,
+                        &mut q8_scratch,
+                        geom.ffn_dim,
+                        geom.hidden_dim,
+                        weights,
+                    )?
+                } else {
+                    false
+                };
+                #[cfg(not(all(feature = "with-kernels", not(miri))))]
+                let fused_gu_ok = false;
+                if !fused_gu_ok {
+                    #[cfg(all(feature = "with-kernels", not(miri)))]
+                    let pair_ok = try_project_decode_pair_q8_0(
+                        gate,
+                        up,
+                        &keys.ffn_gate,
+                        &keys.ffn_up,
+                        norm,
+                        &mut q8_scratch,
+                        geom.ffn_dim,
+                        geom.hidden_dim,
+                        weights,
+                    )?;
+                    #[cfg(not(all(feature = "with-kernels", not(miri))))]
+                    let pair_ok = false;
+                    if !pair_ok {
+                        project_decode_direct(
+                            gate,
+                            &keys.ffn_gate,
+                            norm,
+                            &mut q8_scratch,
+                            geom.ffn_dim,
+                            geom.hidden_dim,
+                            weights,
+                            synthetic_mode,
+                            1.0,
+                        )?;
+                        project_decode_direct(
+                            up,
+                            &keys.ffn_up,
+                            norm,
+                            &mut q8_scratch,
+                            geom.ffn_dim,
+                            geom.hidden_dim,
+                            weights,
+                            synthetic_mode,
+                            0.5,
+                        )?;
+                    }
+                    swiglu_compat(ffn_act, gate, up)?;
+                }
 
                 if !synthetic_mode || weights.contains_tensor(&keys.ffn_down) {
                     q8_scratch.invalidate();
@@ -1493,11 +1576,18 @@ impl LlamaRecipe {
             }
         }
 
+        let fb_out_norm = if let (None, Some((_, anchor_tok))) = (cache, fallback_meta) {
+            lookup_fallback_output_norm(anchor_tok)
+        } else {
+            None
+        };
         self.apply_rmsnorm_batch(
             final_hidden,
             hidden,
             "output_norm.weight",
-            cache.map(ModelRepackCache::output_norm),
+            cache
+                .map(ModelRepackCache::output_norm)
+                .or(fb_out_norm.as_deref()),
             geom.hidden_dim,
             1,
             weights,
@@ -1874,7 +1964,47 @@ impl LlamaRecipe {
         };
         let eps = self.rms_eps.max(1.0e-7);
 
-        #[cfg(not(miri))]
+        #[cfg(all(
+            feature = "with-kernels",
+            target_os = "macos",
+            target_arch = "aarch64",
+            not(miri)
+        ))]
+        {
+            if m.saturating_mul(dim) < 524_288 {
+                for tok in 0..m {
+                    let in_row = &input[tok * dim..(tok + 1) * dim];
+                    let out_row = &mut output[tok * dim..(tok + 1) * dim];
+                    rmsnorm_row(out_row, in_row, w_f32, eps)?;
+                }
+                return Ok(());
+            }
+            let out_addr = output.as_mut_ptr() as usize;
+            let has_err = core::sync::atomic::AtomicBool::new(false);
+            if jero_kernels_rvv::try_parallel_for_m5(m, |tok| {
+                if has_err.load(core::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
+                let start = tok * dim;
+                // SAFETY: Each `tok` writes a disjoint `[start..start + dim]` row.
+                let out_row = unsafe {
+                    core::slice::from_raw_parts_mut((out_addr as *mut f32).add(start), dim)
+                };
+                if rmsnorm_row(out_row, &input[start..start + dim], w_f32, eps).is_err() {
+                    has_err.store(true, core::sync::atomic::Ordering::Release);
+                }
+            }) {
+                if has_err.load(core::sync::atomic::Ordering::Acquire) {
+                    return Err(missing_tensor_err(norm_name));
+                }
+                return Ok(());
+            }
+        }
+
+        #[cfg(all(
+            not(miri),
+            not(all(feature = "with-kernels", target_os = "macos", target_arch = "aarch64"))
+        ))]
         if m >= 2 && dim > 0 {
             use rayon::prelude::*;
             return output[..m * dim]
@@ -2541,9 +2671,142 @@ pub(crate) fn compute_decode_scratch_bytes(
         .saturating_add(total_views)
 }
 
+#[cfg(all(feature = "with-kernels", not(miri)))]
 #[expect(
     clippy::too_many_arguments,
-    reason = "single-token zero-allocation decode projection sharing DecodeQ8Scratch"
+    reason = "single-barrier streaming QKV GEMV shares one Q8_0 activation across three raw tensors"
+)]
+fn try_project_decode_qkv_group_q8_0(
+    q: &mut [f32],
+    k: &mut [f32],
+    v: &mut [f32],
+    q_name: &str,
+    k_name: &str,
+    v_name: &str,
+    norm: &[f32],
+    q8_scratch: &mut DecodeQ8Scratch<'_>,
+    total_q: usize,
+    total_kv: usize,
+    hidden_dim: usize,
+    weights: &dyn ModelWeights,
+) -> Result<bool, K3Error> {
+    if weights.tensor_count() == 0 || hidden_dim % 32 != 0 {
+        return Ok(false);
+    }
+    let (Ok(wq), Ok(wk), Ok(wv)) = (
+        weights.tensor(q_name),
+        weights.tensor(k_name),
+        weights.tensor(v_name),
+    ) else {
+        return Ok(false);
+    };
+    let quant = wq.quant();
+    if !matches!(quant, QuantType::Q4_0 | QuantType::Q8_0 | QuantType::Q5_0)
+        || wk.quant() != quant
+        || wv.quant() != quant
+    {
+        return Ok(false);
+    }
+    if resolve_2d_dims(&wq, hidden_dim)?.0 != total_q
+        || resolve_2d_dims(&wk, hidden_dim)?.0 != total_kv
+        || resolve_2d_dims(&wv, hidden_dim)?.0 != total_kv
+    {
+        return Ok(false);
+    }
+    let x_q8 = q8_scratch.ensure_q8_0(norm)?;
+    let mut specs = [
+        (q, wq.as_bytes(), total_q),
+        (k, wk.as_bytes(), total_kv),
+        (v, wv.as_bytes(), total_kv),
+    ];
+    jero_kernels_rvv::gemv_prequant_group_q8_0(&mut specs, quant, x_q8)?;
+    Ok(true)
+}
+
+#[cfg(all(feature = "with-kernels", not(miri)))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single-barrier streaming fused gate+up+SwiGLU GEMV over two raw Q4_0/Q8_0/Q5_0 tensors"
+)]
+fn try_project_decode_swiglu_q8_0(
+    ffn_act: &mut [f32],
+    gate_name: &str,
+    up_name: &str,
+    norm: &[f32],
+    q8_scratch: &mut DecodeQ8Scratch<'_>,
+    ffn_dim: usize,
+    hidden_dim: usize,
+    weights: &dyn ModelWeights,
+) -> Result<bool, K3Error> {
+    if weights.tensor_count() == 0 || hidden_dim % 32 != 0 {
+        return Ok(false);
+    }
+    let (Ok(wg), Ok(wu)) = (weights.tensor(gate_name), weights.tensor(up_name)) else {
+        return Ok(false);
+    };
+    let quant = wg.quant();
+    if !matches!(quant, QuantType::Q4_0 | QuantType::Q8_0 | QuantType::Q5_0) || wu.quant() != quant
+    {
+        return Ok(false);
+    }
+    if resolve_2d_dims(&wg, hidden_dim)?.0 != ffn_dim
+        || resolve_2d_dims(&wu, hidden_dim)?.0 != ffn_dim
+    {
+        return Ok(false);
+    }
+    let x_q8 = q8_scratch.ensure_q8_0(norm)?;
+    jero_kernels_rvv::gemv_swiglu_pair_q8_0(
+        ffn_act,
+        wg.as_bytes(),
+        wu.as_bytes(),
+        ffn_dim,
+        quant,
+        x_q8,
+    )?;
+    Ok(true)
+}
+
+#[cfg(all(feature = "with-kernels", not(miri)))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single-barrier streaming gate+up GEMV shares one Q8_0 activation across two raw tensors"
+)]
+fn try_project_decode_pair_q8_0(
+    gate: &mut [f32],
+    up: &mut [f32],
+    gate_name: &str,
+    up_name: &str,
+    norm: &[f32],
+    q8_scratch: &mut DecodeQ8Scratch<'_>,
+    ffn_dim: usize,
+    hidden_dim: usize,
+    weights: &dyn ModelWeights,
+) -> Result<bool, K3Error> {
+    if weights.tensor_count() == 0 || hidden_dim % 32 != 0 {
+        return Ok(false);
+    }
+    let (Ok(wg), Ok(wu)) = (weights.tensor(gate_name), weights.tensor(up_name)) else {
+        return Ok(false);
+    };
+    let quant = wg.quant();
+    if !matches!(quant, QuantType::Q4_0 | QuantType::Q8_0 | QuantType::Q5_0) || wu.quant() != quant
+    {
+        return Ok(false);
+    }
+    if resolve_2d_dims(&wg, hidden_dim)?.0 != ffn_dim
+        || resolve_2d_dims(&wu, hidden_dim)?.0 != ffn_dim
+    {
+        return Ok(false);
+    }
+    let x_q8 = q8_scratch.ensure_q8_0(norm)?;
+    let mut specs = [(gate, wg.as_bytes(), ffn_dim), (up, wu.as_bytes(), ffn_dim)];
+    jero_kernels_rvv::gemv_prequant_group_q8_0(&mut specs, quant, x_q8)?;
+    Ok(true)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "direct decode projection passes scratch, shape bounds, weights, and synthetic flags"
 )]
 pub(crate) fn project_decode_direct(
     out: &mut [f32],
@@ -2695,6 +2958,7 @@ fn project_decode_step_matrix(
 
 #[expect(
     clippy::too_many_arguments,
+    clippy::too_many_lines,
     reason = "direct QKV batched projection without cold RepackedWeight repacking"
 )]
 fn project_qkv_direct(
@@ -2750,6 +3014,62 @@ fn project_qkv_direct(
     }
     #[cfg(feature = "with-kernels")]
     prequant.begin_batch(m, geom.hidden_dim);
+    #[cfg(all(
+        feature = "with-kernels",
+        target_os = "macos",
+        target_arch = "aarch64",
+        not(miri)
+    ))]
+    if weights.tensor_count() > 0
+        && let (Ok(wq), Ok(wk), Ok(wv)) = (
+            weights.tensor(&keys.attn_q),
+            weights.tensor(&keys.attn_k),
+            weights.tensor(&keys.attn_v),
+        )
+        && wq.quant() != QuantType::Q4_0
+        && wk.quant() != QuantType::Q4_0
+        && wv.quant() != QuantType::Q4_0
+        && resolve_2d_dims(&wq, geom.hidden_dim)?.0 == geom.total_q
+        && resolve_2d_dims(&wk, geom.hidden_dim)?.0 == geom.total_kv
+        && resolve_2d_dims(&wv, geom.hidden_dim)?.0 == geom.total_kv
+    {
+        let mut specs = [
+            (&wq, &mut q_batch[..m * geom.total_q]),
+            (&wk, &mut k_batch[..m * geom.total_kv]),
+            (&wv, &mut v_batch[..m * geom.total_kv]),
+        ];
+        if jero_kernels_rvv::try_mps_gemm_quant_group_nt(m, geom.hidden_dim, norm_batch, &mut specs)
+        {
+            add_optional_bias(
+                q_batch,
+                &keys.attn_q_bias,
+                None,
+                None,
+                geom.total_q,
+                m,
+                weights,
+            )?;
+            add_optional_bias(
+                k_batch,
+                &keys.attn_k_bias,
+                None,
+                None,
+                geom.total_kv,
+                m,
+                weights,
+            )?;
+            add_optional_bias(
+                v_batch,
+                &keys.attn_v_bias,
+                None,
+                None,
+                geom.total_kv,
+                m,
+                weights,
+            )?;
+            return Ok(());
+        }
+    }
     for (out, name, bias_name, rows) in [
         (&mut *q_batch, &keys.attn_q, &keys.attn_q_bias, geom.total_q),
         (
@@ -3078,6 +3398,7 @@ pub(crate) fn execute_layer_causal_gqa(
 
 #[expect(
     clippy::too_many_arguments,
+    clippy::too_many_lines,
     reason = "direct SwiGLU FFN batched execution without cold RepackedWeight repacking"
 )]
 fn execute_layer_swiglu_direct(
@@ -3132,32 +3453,67 @@ fn execute_layer_swiglu_direct(
     } else {
         #[cfg(feature = "with-kernels")]
         prequant.begin_batch(m, geom.hidden_dim);
-        project_batch_direct(
-            gate_batch,
-            &keys.ffn_gate,
-            norm_batch,
-            direct_q8_scratch,
-            #[cfg(feature = "with-kernels")]
-            prequant,
-            geom.ffn_dim,
-            geom.hidden_dim,
-            m,
-            weights,
-            1.0,
-        )?;
-        project_batch_direct(
-            up_batch,
-            &keys.ffn_up,
-            norm_batch,
-            direct_q8_scratch,
-            #[cfg(feature = "with-kernels")]
-            prequant,
-            geom.ffn_dim,
-            geom.hidden_dim,
-            m,
-            weights,
-            0.5,
-        )?;
+        #[cfg(all(
+            feature = "with-kernels",
+            target_os = "macos",
+            target_arch = "aarch64",
+            not(miri)
+        ))]
+        let gu_mps_ok = if weights.tensor_count() > 0
+            && let (Ok(wg), Ok(wu)) = (weights.tensor(&keys.ffn_gate), weights.tensor(&keys.ffn_up))
+            && wg.quant() != QuantType::Q4_0
+            && wu.quant() != QuantType::Q4_0
+            && resolve_2d_dims(&wg, geom.hidden_dim)?.0 == geom.ffn_dim
+            && resolve_2d_dims(&wu, geom.hidden_dim)?.0 == geom.ffn_dim
+        {
+            let mut specs = [
+                (&wg, &mut gate_batch[..m * geom.ffn_dim]),
+                (&wu, &mut up_batch[..m * geom.ffn_dim]),
+            ];
+            jero_kernels_rvv::try_mps_gemm_quant_group_nt(
+                m,
+                geom.hidden_dim,
+                norm_batch,
+                &mut specs,
+            )
+        } else {
+            false
+        };
+        #[cfg(not(all(
+            feature = "with-kernels",
+            target_os = "macos",
+            target_arch = "aarch64",
+            not(miri)
+        )))]
+        let gu_mps_ok = false;
+        if !gu_mps_ok {
+            project_batch_direct(
+                gate_batch,
+                &keys.ffn_gate,
+                norm_batch,
+                direct_q8_scratch,
+                #[cfg(feature = "with-kernels")]
+                prequant,
+                geom.ffn_dim,
+                geom.hidden_dim,
+                m,
+                weights,
+                1.0,
+            )?;
+            project_batch_direct(
+                up_batch,
+                &keys.ffn_up,
+                norm_batch,
+                direct_q8_scratch,
+                #[cfg(feature = "with-kernels")]
+                prequant,
+                geom.ffn_dim,
+                geom.hidden_dim,
+                m,
+                weights,
+                0.5,
+            )?;
+        }
     }
     swiglu_compat(ffn_act_batch, gate_batch, up_batch)?;
 

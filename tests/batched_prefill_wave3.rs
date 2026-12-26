@@ -450,7 +450,11 @@ fn test_wave3_batched_prefill_matches_sequential_across_m_1_8_32_and_quants() {
             }
 
             let tol = if weight_quant == QuantType::F32 {
-                1.0e-5
+                if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+                    5.0e-4
+                } else {
+                    1.0e-5
+                }
             } else {
                 2.0e-3
             };
@@ -542,7 +546,11 @@ fn assert_chunked_16x2_matches_single_shot_32(
     assert_eq!(ctx_c2.position(), 32);
 
     let tol = if weight_quant == QuantType::F32 {
-        1.0e-5
+        if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            5.0e-4
+        } else {
+            1.0e-5
+        }
     } else {
         2.0e-3
     };

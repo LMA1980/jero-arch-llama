@@ -1031,7 +1031,7 @@ impl<'a> DecodeQ8Scratch<'a> {
         self.valid_q8_k_len = 0;
     }
 
-    fn ensure_q8_0(&mut self, x: &[f32]) -> Result<&[BlockQ8_0], K3Error> {
+    pub(crate) fn ensure_q8_0(&mut self, x: &[f32]) -> Result<&[BlockQ8_0], K3Error> {
         let blocks = x.len() / 32;
         if blocks == 0 || x.len() % 32 != 0 || blocks > self.q8_0.len() {
             return Err(K3Error::TensorBoundsError {
