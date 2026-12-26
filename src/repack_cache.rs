@@ -2952,6 +2952,8 @@ pub(crate) struct CachedFallbackGeometry {
     pub has_output_weight: bool,
 }
 
+type CachedLayerNormPair = (Option<Arc<Aligned128F32>>, Option<Arc<Aligned128F32>>);
+
 #[derive(Default)]
 struct ActiveModelFallbackCache {
     anchor: Option<ModelAnchor>,
@@ -2959,6 +2961,8 @@ struct ActiveModelFallbackCache {
     vectors_1d: ZeroAllocBucketMap<Arc<Aligned128F32>>,
     model_meta: Option<CachedFallbackGeometry>,
     layer_biases: Vec<CachedLayerBiasFlags>,
+    layer_norms: Vec<CachedLayerNormPair>,
+    output_norm: Option<Arc<Aligned128F32>>,
 }
 
 static ACTIVE_FALLBACK_CACHE: OnceLock<RwLock<ActiveModelFallbackCache>> = OnceLock::new();
@@ -3066,6 +3070,8 @@ pub fn set_active_model_anchor(anchor_tensor: &TensorView<'_>) {
         guard.vectors_1d.clear();
         guard.model_meta = None;
         guard.layer_biases.clear();
+        guard.layer_norms.clear();
+        guard.output_norm = None;
         guard.anchor = Some(next);
     }
 }
@@ -3080,6 +3086,8 @@ pub fn clear_repack_cache() {
     guard.vectors_1d.clear();
     guard.model_meta = None;
     guard.layer_biases.clear();
+    guard.layer_norms.clear();
+    guard.output_norm = None;
 }
 
 pub(crate) fn lookup_fallback_geometry(
@@ -3111,10 +3119,16 @@ pub(crate) fn lookup_fallback_geometry(
         .map(|meta| (meta, (ptr_addr, content_hash)))
 }
 
-pub(crate) fn lookup_fallback_layer_biases(
+type FallbackLayerState = (
+    CachedLayerBiasFlags,
+    Option<Arc<Aligned128F32>>,
+    Option<Arc<Aligned128F32>>,
+);
+
+pub(crate) fn lookup_fallback_layer_state(
     anchor_token: (usize, u64),
     layer: usize,
-) -> Option<CachedLayerBiasFlags> {
+) -> Option<FallbackLayerState> {
     let guard = fallback_cache()
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -3125,13 +3139,36 @@ pub(crate) fn lookup_fallback_layer_biases(
     {
         return None;
     }
-    guard.layer_biases.get(layer).copied()
+    let biases = guard.layer_biases.get(layer).copied()?;
+    let (attn_n, ffn_n) = guard
+        .layer_norms
+        .get(layer)
+        .map_or((None, None), |(a, f)| (a.clone(), f.clone()));
+    Some((biases, attn_n, ffn_n))
+}
+
+pub(crate) fn lookup_fallback_output_norm(
+    anchor_token: (usize, u64),
+) -> Option<Arc<Aligned128F32>> {
+    let guard = fallback_cache()
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !guard
+        .anchor
+        .as_ref()
+        .is_some_and(|a| a.ptr_addr == anchor_token.0 && a.content_hash == anchor_token.1)
+    {
+        return None;
+    }
+    guard.output_norm.clone()
 }
 
 pub(crate) fn store_fallback_geometry(
     anchor_tensor: &TensorView<'_>,
     meta: CachedFallbackGeometry,
     layer_biases: Vec<CachedLayerBiasFlags>,
+    layer_norms: Vec<CachedLayerNormPair>,
+    output_norm: Option<Arc<Aligned128F32>>,
 ) -> (usize, u64) {
     let raw = anchor_tensor.as_bytes();
     let ptr_addr = raw.as_ptr() as usize;
@@ -3146,6 +3183,8 @@ pub(crate) fn store_fallback_geometry(
     {
         guard.model_meta = Some(meta);
         guard.layer_biases = layer_biases;
+        guard.layer_norms = layer_norms;
+        guard.output_norm = output_norm;
     }
     (ptr_addr, content_hash)
 }
